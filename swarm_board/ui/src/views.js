@@ -62,7 +62,7 @@ function tTick(a) {
 }
 const tLnk = (a) => { const L = (a && a.links) || []; return L.find((l) => l.kind === 'thread' && l.id) || L.find((l) => l.kind === 'session' && l.id) || null; };
 function aHtml(f, a) {
-  const tok = a.tokens ? `${fTok(a.tokens.in)} in · ${fTok(a.tokens.cache)} cached · ${fTok(a.tokens.out)} out` : '—';
+  const tok = a.tokens ? `${fTok(a.tokens.in)} in · ${fTok(a.tokens.cache)} cached · ${fTok(a.tokens.out)} out` : a.usageDeduped ? 'Included in session' : '—';
   tTick(a);
   const outs = (a.outputIds || []).map((id) => gOut(f, id)).filter(Boolean), E_ = a.errors || [], T = a.trace || [],
     res = a.result || (a.verdict ? null : a.last), wsObj = a.workstream ? (f.workstreams || []).find((w) => w.id === a.workstream) : null, tid = tLnk(a),
@@ -71,7 +71,7 @@ function aHtml(f, a) {
     `<h2 class="ah2">${E(aTk(a))}</h2>` +
     D_('fx fxw', `${emb(a.lab, a.state)}<span class="labl" style="color:${labC(a.lab)}">${E(labN(a.lab))}</span> <span class="mono mist" style="font-size:15px">${E(a.model || '')}</span>`) +
     `<div class="st" style="color:${isStop(a) ? C.bad : C.ink}">${sIc(a.state, stCol(a))}${E(stWord(a))}${a.verdict ? ` · ✓ ${E(a.verdict)}` : ''}</div>` +
-    D_('tele', D_('', KK('Elapsed') + `<b${a.state === 'running' ? ' data-live' : ''}>${a.durS != null ? fDur(a.durS) : '—'}</b>`) + D_('', KK('Tokens') + `<b>${tok}</b>`) + D_('', KK('Est. cost') + `<b>${fUsd(a.costUsd, a.costEstimated)}</b>`)) +
+    D_('tele', D_('', KK('Elapsed') + `<b${a.state === 'running' ? ' data-live' : ''}>${a.durS != null ? fDur(a.durS) : '—'}</b>`) + D_('', KK('Tokens') + `<b>${tok}</b>`) + D_('', KK('Est. cost') + `<b>${a.costUsd == null && a.usageDeduped ? 'Included in session' : fUsd(a.costUsd, a.costEstimated)}</b>`)) +
     D_('fr', KK('Result') + (res ? D_('md prose', md(res).html) : a.verdict && a.outputIds && a.outputIds[0] ? TB(`data-out="${E(a.outputIds[0])}"`, 'Read the verdict →') : EMP('No result recorded yet.'))) +
     vk('Chat &amp; session', lBlk(a)) + (outs.length ? vk('Outputs', `<ul class="rows">${JN(outs, (o) => oRow(f, o, false))}</ul>`) : '') +
     (E_.length ? `<details class="lfold vk" ${S.er ? 'open' : ''} id="errs"><summary>${LX}${errN(a)} error${errN(a) > 1 ? 's' : ''} · ${E(String(E_[0].kind || '').replace(/_/g, ' '))}</summary><table class="tbl"><tbody>${JN(E_, (e) => `<tr><td class="mono">${E(e.at || '')}</td><td>${E(e.kind)} ×${e.count}</td></tr>`)}</tbody></table>${D_('md', JN(E_, (e) => `<pre class="err"><code>${E(e.msg)}</code></pre>`))}</details>` : '') +

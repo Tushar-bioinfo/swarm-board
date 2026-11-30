@@ -15,12 +15,14 @@ from ..safety import is_path_allowed
 from ..schema import (
     RateTable,
     UsageIndex,
+    get_claude_jsonl_map,
     make_agent,
     make_flow,
     make_output,
     make_session_link,
     normalize_lab,
     parse_iso_ts,
+    resolve_claude_usage,
     to_iso_utc,
 )
 from .agy_swarms import default_brain_roots as _agy_default_brain_roots
@@ -171,6 +173,7 @@ def _dir_sig(
     usage_index: UsageIndex | None,
     grok_lookup: _GrokUsageLookup | None,
     agy_lookup: _AgyTranscriptLookup | None = None,
+    claude_root: Path | None = None,
 ) -> tuple[Any, ...]:
     entries: list[tuple[str, int, int]] = []
     try:
@@ -191,6 +194,7 @@ def _dir_sig(
         _stat_sig(usage_index.path) if usage_index else None,
         str(grok_lookup.root) if grok_lookup else "",
         tuple(str(p) for p in agy_lookup.roots) if agy_lookup else (),
+        str(claude_root) if claude_root else "",
     )
 
 
@@ -524,9 +528,10 @@ def _resolve_usage_and_cost(
     usage_index: UsageIndex | None,
     grok_lookup: _GrokUsageLookup | None,
     agy_lookup: _AgyTranscriptLookup | None = None,
+    claude_map: dict[str, Path] | None = None,
     rate_table: RateTable | None,
 ) -> tuple[dict[str, int] | None, float | None, bool, Path | None, int | None, list[list[Any]]]:
-    """Join session_id to real tokens/cost/cacheRead/trace via UsageIndex -> Grok usage.json -> AGY transcript -> fallback."""
+    """Join session_id to real tokens/cost/cacheRead/trace via UsageIndex -> Claude JSONL -> Grok usage.json -> AGY transcript -> fallback."""
     tokens: dict[str, int] | None = None
     cost_usd: float | None = None
     cost_estimated = True
@@ -534,6 +539,12 @@ def _resolve_usage_and_cost(
     transcript_path: Path | None = None
     cache_read: int | None = None
     trace: list[list[Any]] = []
+    cli_lower = (cli or "").strip().lower()
+    is_claude = (
+        (lab == "anthropic")
+        or (cli_lower in ("claude", "claudeagent"))
+        or bool(session_id and claude_map and session_id in claude_map)
+    )
 
     if reported_cost is not None:
         try:
@@ -542,10 +553,21 @@ def _resolve_usage_and_cost(
         except (TypeError, ValueError):
             cost_usd = None
 
-    if session_id and usage_index is not None:
-        usage_rec = usage_index.get(session_id)
-    if usage_rec is None and session_id and grok_lookup is not None:
-        usage_rec = grok_lookup.get(session_id)
+    if session_id and is_claude:
+        usage_rec, tr_cl_path = resolve_claude_usage(
+            session_id,
+            usage_index=usage_index,
+            claude_map=claude_map,
+        )
+        if tr_cl_path is not None:
+            transcript_path = tr_cl_path
+        if usage_rec is not None and usage_rec.get("trace"):
+            trace = list(usage_rec["trace"])
+    else:
+        if session_id and usage_index is not None:
+            usage_rec = usage_index.get(session_id)
+        if usage_rec is None and session_id and grok_lookup is not None:
+            usage_rec = grok_lookup.get(session_id)
 
     if usage_rec is not None:
         tokens = {
@@ -560,12 +582,22 @@ def _resolve_usage_and_cost(
                 cost_usd = round(float(rec_cost), 4)
                 cost_estimated = False
             elif rate_table is not None:
+                primary_model = usage_rec.get("model") or model
                 cost_usd = rate_table.estimate_cost_usd(
-                    usage_rec.get("model") or model,
+                    primary_model,
                     tokens,
                     cache_read=usage_rec.get("cacheRead"),
                     cache_write=usage_rec.get("cacheWrite"),
+                    cache_write_1h=usage_rec.get("cacheWrite1h"),
                 )
+                if cost_usd is None and model and model != primary_model:
+                    cost_usd = rate_table.estimate_cost_usd(
+                        model,
+                        tokens,
+                        cache_read=usage_rec.get("cacheRead"),
+                        cache_write=usage_rec.get("cacheWrite"),
+                        cache_write_1h=usage_rec.get("cacheWrite1h"),
+                    )
                 cost_estimated = True
 
     if cost_usd is None and fallback_cost is not None:
@@ -576,7 +608,6 @@ def _resolve_usage_and_cost(
             cost_usd = None
 
     # Standalone AGY CLI transcript join for google/agy agents lacking tokens (even if costUsd exists).
-    cli_lower = (cli or "").strip().lower()
     is_google_agy = (lab == "google") or (cli_lower in ("agy", "antigravity", "gemini"))
     if tokens is None and session_id and agy_lookup is not None and is_google_agy:
         agy_rec, transcript_path = agy_lookup.get(session_id)
@@ -673,18 +704,27 @@ def _parse_committee_dir(
     usage_index: UsageIndex | None,
     grok_lookup: _GrokUsageLookup | None,
     agy_lookup: _AgyTranscriptLookup | None,
+    claude_root: Path | None = None,
+    claude_map: dict[str, Path] | None = None,
     rate_table: RateTable | None,
     now_ts: float,
     seen_session_ids: set[str],
     use_cache: bool = True,
 ) -> dict[str, Any] | None:
     cache_key = ("committee", str(run_dir))
-    sig = _dir_sig(run_dir, rate_table, usage_index, grok_lookup, agy_lookup) if use_cache else None
+    sig = _dir_sig(run_dir, rate_table, usage_index, grok_lookup, agy_lookup, claude_root) if use_cache else None
     if use_cache and sig is not None:
         cached = _lru_get(_DIR_RUN_CACHE, cache_key)
         if cached is not _MISSING:
-            c_sig, c_ref_sigs, c_flow, c_sids, c_live_mtimes, c_has_queued, c_dir_mtime = cached
-            if c_sig == sig and all(_stat_sig(p) == s for p, s in c_ref_sigs):
+            c_sig, c_ref_sigs, c_claude_res, c_flow, c_sids, c_live_mtimes, c_has_queued, c_dir_mtime = cached
+            if (
+                c_sig == sig
+                and all(_stat_sig(p) == s for p, s in c_ref_sigs)
+                and all(
+                    (str(claude_map[sid]) if (claude_map and sid in claude_map) else None) == c_path
+                    for sid, c_path in c_claude_res
+                )
+            ):
                 stale_aged = any(
                     (now_ts - md_m) > HARNESS_STALE_THRESHOLD_S
                     for md_m in c_live_mtimes.values()
@@ -731,6 +771,7 @@ def _parse_committee_dir(
     timestamps: list[float] = []
     run_session_ids: list[str] = []
     matched_tr_paths: list[str] = []
+    expected_claude_sids: set[str] = set()
     running_count = 0
     live_md_mtimes: dict[str, float] = {}
     has_queued = False
@@ -847,6 +888,9 @@ def _parse_committee_dir(
         seat_verdicts.append((verdict, weight if weight is not None else 1.0))
 
         agent_lab = normalize_lab(model, member.get("lab") or cli)
+        sid_cl = str(session_id).strip() if session_id else ""
+        if sid_cl:
+            expected_claude_sids.add(sid_cl)
         reported_cost = out_data.get("cost_usd") if out_data else None
         tokens, cost_usd, cost_estimated, tr_path, cache_read, trace = _resolve_usage_and_cost(
             session_id,
@@ -858,6 +902,7 @@ def _parse_committee_dir(
             usage_index=usage_index,
             grok_lookup=grok_lookup,
             agy_lookup=agy_lookup,
+            claude_map=claude_map,
             rate_table=rate_table,
         )
         if tr_path is not None:
@@ -1005,10 +1050,14 @@ def _parse_committee_dir(
         ]
         for trp in matched_tr_paths:
             ref_sigs.append((trp, _stat_sig(trp)))
+        claude_res = tuple(
+            (sid, str(claude_map[sid]) if (claude_map and sid in claude_map) else None)
+            for sid in sorted(expected_claude_sids)
+        )
         _lru_set(
             _DIR_RUN_CACHE,
             cache_key,
-            (sig, ref_sigs, flow, frozenset(run_session_ids), live_md_mtimes, has_queued, dir_latest_mtime),
+            (sig, ref_sigs, claude_res, flow, frozenset(run_session_ids), live_md_mtimes, has_queued, dir_latest_mtime),
             _DIR_RUN_CACHE_MAX,
         )
     return flow
@@ -1020,18 +1069,27 @@ def _parse_orchestrate_dir(
     usage_index: UsageIndex | None,
     grok_lookup: _GrokUsageLookup | None,
     agy_lookup: _AgyTranscriptLookup | None,
+    claude_root: Path | None = None,
+    claude_map: dict[str, Path] | None = None,
     rate_table: RateTable | None,
     now_ts: float,
     seen_session_ids: set[str],
     use_cache: bool = True,
 ) -> dict[str, Any] | None:
     cache_key = ("orchestrate", str(run_dir))
-    sig = _dir_sig(run_dir, rate_table, usage_index, grok_lookup, agy_lookup) if use_cache else None
+    sig = _dir_sig(run_dir, rate_table, usage_index, grok_lookup, agy_lookup, claude_root) if use_cache else None
     if use_cache and sig is not None:
         cached = _lru_get(_DIR_RUN_CACHE, cache_key)
         if cached is not _MISSING:
-            c_sig, c_ref_sigs, c_flow, c_sids, c_live_mtimes, c_has_queued, c_dir_mtime = cached
-            if c_sig == sig and all(_stat_sig(p) == s for p, s in c_ref_sigs):
+            c_sig, c_ref_sigs, c_claude_res, c_flow, c_sids, c_live_mtimes, c_has_queued, c_dir_mtime = cached
+            if (
+                c_sig == sig
+                and all(_stat_sig(p) == s for p, s in c_ref_sigs)
+                and all(
+                    (str(claude_map[sid]) if (claude_map and sid in claude_map) else None) == c_path
+                    for sid, c_path in c_claude_res
+                )
+            ):
                 stale_aged = any(
                     (now_ts - md_m) > HARNESS_STALE_THRESHOLD_S
                     for md_m in c_live_mtimes.values()
@@ -1070,6 +1128,7 @@ def _parse_orchestrate_dir(
     texts_for_refs: list[str] = [str(goal or "")]
     run_session_ids: list[str] = []
     matched_tr_paths: list[str] = []
+    expected_claude_sids: set[str] = set()
     running_count = 0
     live_md_mtimes: dict[str, float] = {}
     has_queued = False
@@ -1218,6 +1277,9 @@ def _parse_orchestrate_dir(
             texts_for_refs.append(response)
 
         agent_lab = normalize_lab(model, cli)
+        sid_cl = str(session_id).strip() if session_id else ""
+        if sid_cl:
+            expected_claude_sids.add(sid_cl)
         reported_cost = out_data.get("cost_usd") if out_data else None
         tokens, cost_usd, cost_estimated, tr_path, cache_read, trace = _resolve_usage_and_cost(
             session_id,
@@ -1229,6 +1291,7 @@ def _parse_orchestrate_dir(
             usage_index=usage_index,
             grok_lookup=grok_lookup,
             agy_lookup=agy_lookup,
+            claude_map=claude_map,
             rate_table=rate_table,
         )
         if tr_path is not None:
@@ -1358,10 +1421,14 @@ def _parse_orchestrate_dir(
         ]
         for trp in matched_tr_paths:
             ref_sigs.append((trp, _stat_sig(trp)))
+        claude_res = tuple(
+            (sid, str(claude_map[sid]) if (claude_map and sid in claude_map) else None)
+            for sid in sorted(expected_claude_sids)
+        )
         _lru_set(
             _DIR_RUN_CACHE,
             cache_key,
-            (sig, ref_sigs, flow, frozenset(run_session_ids), live_md_mtimes, has_queued, dir_latest_mtime),
+            (sig, ref_sigs, claude_res, flow, frozenset(run_session_ids), live_md_mtimes, has_queued, dir_latest_mtime),
             _DIR_RUN_CACHE_MAX,
         )
     return flow
@@ -1374,6 +1441,8 @@ def _parse_sessions_ledger(
     usage_index: UsageIndex | None,
     grok_lookup: _GrokUsageLookup | None,
     agy_lookup: _AgyTranscriptLookup | None,
+    claude_root: Path | None = None,
+    claude_map: dict[str, Path] | None = None,
     rate_table: RateTable | None,
     window_s: float = 300.0,
     max_recent_lines: int = 200,
@@ -1393,12 +1462,20 @@ def _parse_sessions_ledger(
         _stat_sig(usage_index.path) if usage_index else None,
         str(grok_lookup.root) if grok_lookup else "",
         tuple(str(p) for p in agy_lookup.roots) if agy_lookup else (),
+        str(claude_root) if claude_root else "",
     )
     if use_cache:
         cached_flows = _lru_get(_LEDGER_FLOWS_CACHE, ledger_key)
         if cached_flows is not _MISSING:
-            c_sig, c_tr_sigs, c_flows = cached_flows
-            if c_sig == flow_sig and all(_stat_sig(p) == s for p, s in c_tr_sigs):
+            c_sig, c_tr_sigs, c_claude_res, c_flows = cached_flows
+            if (
+                c_sig == flow_sig
+                and all(_stat_sig(p) == s for p, s in c_tr_sigs)
+                and all(
+                    (str(claude_map[sid]) if (claude_map and sid in claude_map) else None) == c_path
+                    for sid, c_path in c_claude_res
+                )
+            ):
                 return c_flows
 
     parsed_key = str(ledger_path)
@@ -1445,7 +1522,7 @@ def _parse_sessions_ledger(
     entries = [e for e in raw_entries if e["_sid"] not in seen_session_ids]
     if len(entries) < 2:
         if use_cache:
-            _lru_set(_LEDGER_FLOWS_CACHE, ledger_key, (flow_sig, [], []), _LEDGER_FLOWS_CACHE_MAX)
+            _lru_set(_LEDGER_FLOWS_CACHE, ledger_key, (flow_sig, [], (), []), _LEDGER_FLOWS_CACHE_MAX)
         return []
 
     entries.sort(key=lambda e: e["_parsed_ts"])
@@ -1464,6 +1541,7 @@ def _parse_sessions_ledger(
 
     flows: list[dict[str, Any]] = []
     matched_tr_paths: list[str] = []
+    expected_claude_sids: set[str] = set()
     for cluster in clusters:
         first_ts = cluster[0]["_parsed_ts"]
         last_ts = cluster[-1]["_parsed_ts"]
@@ -1479,6 +1557,8 @@ def _parse_sessions_ledger(
             ts = rec["_parsed_ts"]
 
             agent_lab = normalize_lab(model, cli)
+            if sid:
+                expected_claude_sids.add(sid)
             tokens, cost_usd, cost_estimated, tr_path, cache_read, trace = _resolve_usage_and_cost(
                 sid,
                 model,
@@ -1488,6 +1568,7 @@ def _parse_sessions_ledger(
                 usage_index=usage_index,
                 grok_lookup=grok_lookup,
                 agy_lookup=agy_lookup,
+                claude_map=claude_map,
                 rate_table=rate_table,
             )
             if tr_path is not None:
@@ -1550,7 +1631,11 @@ def _parse_sessions_ledger(
 
     if use_cache:
         tr_sigs = [(trp, _stat_sig(trp)) for trp in set(matched_tr_paths)]
-        _lru_set(_LEDGER_FLOWS_CACHE, ledger_key, (flow_sig, tr_sigs, flows), _LEDGER_FLOWS_CACHE_MAX)
+        claude_res = tuple(
+            (sid, str(claude_map[sid]) if (claude_map and sid in claude_map) else None)
+            for sid in sorted(expected_claude_sids)
+        )
+        _lru_set(_LEDGER_FLOWS_CACHE, ledger_key, (flow_sig, tr_sigs, claude_res, flows), _LEDGER_FLOWS_CACHE_MAX)
 
     return flows
 
@@ -1568,17 +1653,17 @@ def discover_harness_runs(
     now_ts: float | None = None,
 ) -> list[dict[str, Any]]:
     """Discover committee, orchestrate, and orphaned agent-delegate multi-agent runs."""
-    del claude_root  # Reserved for future fallback compatibility.
-
     c_dirs = _resolve_harness_dirs(committee_dir, DEFAULT_COMMITTEE_DIR, "committee")
     o_dirs = _resolve_harness_dirs(orchestrate_dir, DEFAULT_ORCHESTRATE_DIR, "orchestrate")
     ledger = Path(sessions_ledger) if sessions_ledger is not None else DEFAULT_SESSIONS_LEDGER
     g_root = Path(grok_sessions_root) if grok_sessions_root is not None else DEFAULT_GROK_SESSIONS_ROOT
+    cl_root = Path(claude_root) if claude_root is not None else DEFAULT_CLAUDE_ROOT
 
     rates = rate_table if rate_table is not None else _DEFAULT_RATE_TABLE
     usage = usage_index if usage_index is not None else _DEFAULT_USAGE_INDEX
     grok_lookup = _GrokUsageLookup(g_root)
     agy_lookup = _AgyTranscriptLookup(brain_roots)
+    claude_map = get_claude_jsonl_map(cl_root) if cl_root.is_dir() else {}
     use_cache = now_ts is None
     now = float(now_ts) if now_ts is not None else time.time()
 
@@ -1607,6 +1692,8 @@ def discover_harness_runs(
                 usage_index=usage,
                 grok_lookup=grok_lookup,
                 agy_lookup=agy_lookup,
+                claude_root=cl_root,
+                claude_map=claude_map,
                 rate_table=rates,
                 now_ts=now,
                 seen_session_ids=seen_session_ids,
@@ -1636,6 +1723,8 @@ def discover_harness_runs(
                 usage_index=usage,
                 grok_lookup=grok_lookup,
                 agy_lookup=agy_lookup,
+                claude_root=cl_root,
+                claude_map=claude_map,
                 rate_table=rates,
                 now_ts=now,
                 seen_session_ids=seen_session_ids,
@@ -1652,6 +1741,8 @@ def discover_harness_runs(
             usage_index=usage,
             grok_lookup=grok_lookup,
             agy_lookup=agy_lookup,
+            claude_root=cl_root,
+            claude_map=claude_map,
             rate_table=rates,
             use_cache=use_cache,
         )

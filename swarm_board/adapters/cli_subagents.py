@@ -14,7 +14,10 @@ from typing import Any
 from swarm_board.schema import (
     RateTable,
     UsageIndex,
+    _UUID_RE,
+    _safe_nonneg_int,
     compute_dur_s,
+    get_claude_jsonl_map,
     make_agent,
     make_flow,
     make_link,
@@ -24,6 +27,7 @@ from swarm_board.schema import (
     normalize_lab,
     normalize_state,
     parse_iso_ts,
+    resolve_claude_usage,
     to_iso_utc,
 )
 
@@ -159,13 +163,14 @@ def _parse_claude_subagent_trace(path: Path) -> list[list[Any]]:
         return cached[2]
 
     counts: Counter[str] = Counter()
+    seen_tool_ids: set[str] = set()
     try:
-        with path.open("r", encoding="utf-8", errors="replace") as fh:
-            for line in fh:
-                if '"tool_use"' not in line:
+        with path.open("rb") as fh:
+            for raw_line in fh:
+                if b'"tool_use"' not in raw_line:
                     continue
                 try:
-                    obj = json.loads(line)
+                    obj = json.loads(raw_line)
                 except ValueError:
                     continue
                 if not isinstance(obj, dict):
@@ -180,6 +185,11 @@ def _parse_claude_subagent_trace(path: Path) -> list[list[Any]]:
                             and isinstance(part.get("name"), str)
                             and part["name"].strip()
                         ):
+                            tid = part.get("id")
+                            if isinstance(tid, str) and tid:
+                                if tid in seen_tool_ids:
+                                    continue
+                                seen_tool_ids.add(tid)
                             counts[part["name"].strip()] += 1
     except OSError:
         return []
@@ -964,19 +974,38 @@ def _scan_claude_subagent_files(projects_dir: Path) -> list[Path]:
     if not projects_dir.is_dir():
         return out
     try:
+        real_projects = os.path.realpath(projects_dir)
+    except OSError:
+        return out
+    projects_prefix = real_projects + os.sep
+
+    def _contained(path_str: str) -> str | None:
+        try:
+            real_p = os.path.realpath(path_str)
+        except OSError:
+            return None
+        if real_p == real_projects or real_p.startswith(projects_prefix):
+            return real_p
+        return None
+
+    try:
         with os.scandir(projects_dir) as proj_it:
             proj_entries = [e for e in proj_it if e.is_dir()]
     except OSError:
         return out
 
     for p_entry in proj_entries:
+        if _contained(p_entry.path) is None:
+            continue
         sub_dir = os.path.join(p_entry.path, "subagents")
-        if os.path.isdir(sub_dir):
+        if os.path.isdir(sub_dir) and _contained(sub_dir) is not None:
             try:
                 with os.scandir(sub_dir) as sub_it:
                     for sf in sub_it:
                         if sf.name.startswith("agent-") and sf.name.endswith(".jsonl") and sf.is_file():
-                            out.append(Path(sf.path))
+                            real_sf = _contained(sf.path)
+                            if real_sf is not None:
+                                out.append(Path(sf.path))
             except OSError:
                 pass
         try:
@@ -985,14 +1014,18 @@ def _scan_claude_subagent_files(projects_dir: Path) -> list[Path]:
         except OSError:
             continue
         for c_entry in child_dirs:
+            if _contained(c_entry.path) is None:
+                continue
             sub_dir2 = os.path.join(c_entry.path, "subagents")
-            if not os.path.isdir(sub_dir2):
+            if not os.path.isdir(sub_dir2) or _contained(sub_dir2) is None:
                 continue
             try:
                 with os.scandir(sub_dir2) as sub_it2:
                     for sf in sub_it2:
                         if sf.name.startswith("agent-") and sf.name.endswith(".jsonl") and sf.is_file():
-                            out.append(Path(sf.path))
+                            real_sf = _contained(sf.path)
+                            if real_sf is not None:
+                                out.append(Path(sf.path))
             except OSError:
                 continue
     out.sort()
@@ -1042,18 +1075,35 @@ def _discover_claude_flows(
             team_configs = []
 
     subagent_files = _scan_claude_subagent_files(projects_dir)
+    claude_map = get_claude_jsonl_map(claude_root) if claude_root.is_dir() else {}
     rt_sig = rate_table.cache_signature()
     ui_sig = _stat_ino_sig(usage_index.path)
     cache_key = (str(claude_root), rt_sig, str(usage_index.path))
     if use_cache:
         sub_sigs = tuple((str(sf), _stat_sig(sf)) for sf in subagent_files)
-        claude_sig = (tuple(team_sigs), sub_sigs, rt_sig, ui_sig)
+        parent_jsonl_sigs = tuple(
+            (str(claude_map[pk]), _stat_sig(claude_map[pk]))
+            for pk in sorted({sf.parent.parent.name for sf in subagent_files})
+            if pk in claude_map
+        )
+        claude_sig = (tuple(team_sigs), sub_sigs, parent_jsonl_sigs, rt_sig, ui_sig)
         cached = _lru_get(_CLAUDE_FLOWS_CACHE, cache_key)
         if cached is not _MISSING:
-            c_sig, c_running_mtimes, c_flows = cached
-            if c_sig == claude_sig and not any(
-                rm is None or (now_ts - rm) > CLAUDE_STALE_THRESHOLD_S
-                for rm in c_running_mtimes
+            c_sig, c_claude_res, c_local_parent_sigs, c_running_mtimes, c_flows = cached
+            claude_res_ok = all(
+                (str(claude_map[sid]) if sid in claude_map else None) == c_path
+                and (_stat_sig(claude_map[sid]) if sid in claude_map else None) == c_stat
+                for sid, c_path, c_stat in c_claude_res
+            )
+            local_parents_ok = all(_stat_sig(Path(p)) == st for p, st in c_local_parent_sigs)
+            if (
+                c_sig == claude_sig
+                and claude_res_ok
+                and local_parents_ok
+                and not any(
+                    rm is None or (now_ts - rm) > CLAUDE_STALE_THRESHOLD_S
+                    for rm in c_running_mtimes
+                )
             ):
                 return _refresh_running_durations(c_flows, now_ts)
     else:
@@ -1061,6 +1111,8 @@ def _discover_claude_flows(
 
     flows: list[dict[str, Any]] = []
     running_team_mtimes: list[float | None] = []
+    tracked_claude_sids: set[str] = set()
+    tracked_local_parents: set[str] = set()
 
     # 3a. Claude teams: ~/.claude/teams/*/config.json + ~/.claude/tasks/*/*.json
     for cfg_path in team_configs:
@@ -1114,16 +1166,21 @@ def _discover_claude_flows(
             m_name = str(m.get("name") or m_id)
             m_model = str(m.get("model") or "claude").strip()
             sid = str(m.get("sessionId") or m_id).strip()
+            if sid:
+                tracked_claude_sids.add(sid)
             joined_ts = parse_iso_ts(m.get("joinedAt") or cfg.get("createdAt"))
             if joined_ts is not None:
                 starts.append(joined_ts)
 
-            u_rec = usage_index.get(sid)
+            u_rec, _ = resolve_claude_usage(sid, usage_index=usage_index, claude_map=claude_map)
             tokens = (
                 {"in": u_rec["in"], "cache": u_rec["cache"], "out": u_rec["out"]}
                 if u_rec
                 else None
             )
+            rec_model = u_rec.get("model") if u_rec else None
+            if rec_model and (not m_model or m_model.lower() == "claude"):
+                m_model = rec_model
             cost_usd = u_rec.get("costUsd") if u_rec else None
             if cost_usd is None and tokens is not None:
                 cost_usd = rate_table.estimate_cost_usd(
@@ -1131,7 +1188,16 @@ def _discover_claude_flows(
                     tokens,
                     cache_read=u_rec.get("cacheRead") if u_rec else None,
                     cache_write=u_rec.get("cacheWrite") if u_rec else None,
+                    cache_write_1h=u_rec.get("cacheWrite1h") if u_rec else None,
                 )
+                if cost_usd is None and rec_model and rec_model != m_model:
+                    cost_usd = rate_table.estimate_cost_usd(
+                        rec_model,
+                        tokens,
+                        cache_read=u_rec.get("cacheRead") if u_rec else None,
+                        cache_write=u_rec.get("cacheWrite") if u_rec else None,
+                        cache_write_1h=u_rec.get("cacheWrite1h") if u_rec else None,
+                    )
 
             links = []
             slink = make_session_link("claude", sid)
@@ -1212,6 +1278,22 @@ def _discover_claude_flows(
 
     # 3b. Claude subagent JSONLs: ~/.claude/projects/**/subagents/agent-*.jsonl
     if subagent_files:
+        try:
+            real_projects_str: str | None = os.path.realpath(projects_dir)
+        except OSError:
+            real_projects_str = None
+        real_projects_prefix = (real_projects_str + os.sep) if real_projects_str else None
+
+        def _contained_read_path(p: Path) -> Path | None:
+            if not real_projects_str or not real_projects_prefix:
+                return None
+            try:
+                rp = os.path.realpath(p)
+            except OSError:
+                return None
+            if rp == real_projects_str or rp.startswith(real_projects_prefix):
+                return Path(rp)
+            return None
 
         grouped: dict[str, list[Path]] = {}
         for sf in subagent_files:
@@ -1224,12 +1306,16 @@ def _discover_claude_flows(
             starts = []
             ends = []
             cwd = None
+            first_parent_sid: str | None = None
 
             for sf in files:
-                tail = _read_tail_jsonl(sf, max_lines=30)
-                sid = sf.stem
+                read_path = _contained_read_path(sf)
+                if read_path is None:
+                    continue
+                tail = _read_tail_jsonl(read_path, max_lines=30)
+                sub_key = sf.stem
                 model = "claude"
-                in_tok = cache_tok = cache_read_tok = out_tok = 0
+                in_tok = cache_tok = cache_read_tok = cache_write_tok = cache_write_1h_tok = out_tok = 0
                 last_msg: str | None = None
                 first_ts: float | None = None
                 last_ts: float | None = None
@@ -1243,25 +1329,46 @@ def _discover_claude_flows(
                             last_ts = ts
                     if not cwd and isinstance(entry.get("cwd"), str):
                         cwd = entry["cwd"]
-                    if isinstance(entry.get("sessionId"), str):
-                        sid = entry["sessionId"]
+                    if not first_parent_sid and isinstance(entry.get("sessionId"), str) and entry["sessionId"].strip():
+                        first_parent_sid = entry["sessionId"].strip()
                     msg = entry.get("message") if isinstance(entry.get("message"), dict) else {}
                     if isinstance(msg.get("model"), str):
-                        model = msg["model"]
+                        raw_m = msg["model"].strip()
+                        if raw_m and not raw_m.startswith("<"):
+                            model = raw_m
                     usage = msg.get("usage") if isinstance(msg.get("usage"), dict) else {}
-                    in_tok += int(usage.get("input_tokens") or 0)
-                    cr_val = int(usage.get("cache_read_input_tokens") or 0)
-                    cache_read_tok += cr_val
-                    cache_tok += cr_val + int(
-                        usage.get("cache_creation_input_tokens") or 0
-                    )
-                    out_tok += int(usage.get("output_tokens") or 0)
+                    u_in = _safe_nonneg_int(usage.get("input_tokens"))
+                    u_cr = _safe_nonneg_int(usage.get("cache_read_input_tokens"))
+                    u_cw_tot = _safe_nonneg_int(usage.get("cache_creation_input_tokens"))
+                    u_out = _safe_nonneg_int(usage.get("output_tokens"))
+                    cw_obj = usage.get("cache_creation")
+                    if isinstance(cw_obj, dict):
+                        u_cw_1h = _safe_nonneg_int(cw_obj.get("ephemeral_1h_input_tokens"))
+                        u_cw_5m = _safe_nonneg_int(cw_obj.get("ephemeral_5m_input_tokens"))
+                    else:
+                        u_cw_1h = 0
+                        u_cw_5m = 0
+                    if (
+                        u_in is not None
+                        and u_cr is not None
+                        and u_cw_tot is not None
+                        and u_out is not None
+                        and u_cw_1h is not None
+                        and u_cw_5m is not None
+                    ):
+                        cw_tot = max(u_cw_tot, u_cw_5m + u_cw_1h)
+                        in_tok += u_in
+                        cache_read_tok += u_cr
+                        cache_write_tok += cw_tot
+                        cache_write_1h_tok += u_cw_1h
+                        cache_tok += u_cr + cw_tot
+                        out_tok += u_out
                     content = msg.get("content")
                     if isinstance(content, str) and content.strip():
                         last_msg = content.strip()
 
                 try:
-                    st = sf.stat()
+                    st = read_path.stat()
                     if last_ts is None:
                         last_ts = st.st_mtime
                     fsize = st.st_size
@@ -1273,19 +1380,52 @@ def _discover_claude_flows(
                 if last_ts is not None:
                     ends.append(last_ts)
 
-                u_rec = usage_index.get(sid)
+                u_rec, _ = resolve_claude_usage(
+                    sub_key,
+                    usage_index=usage_index,
+                    explicit_path=read_path,
+                )
                 tokens: dict[str, int] | None = None
                 cache_read_val: int | None = None
+                cache_write_val: int | None = None
+                cache_write_1h_val: int | None = None
                 cost_usd: float | None = None
-                if u_rec:
-                    tokens = {"in": u_rec["in"], "cache": u_rec["cache"], "out": u_rec["out"]}
+                rec_model: str | None = None
+                sub_trace: list[list[Any]] = []
+                if u_rec is not None and (u_rec.get("in", 0) + u_rec.get("cache", 0) + u_rec.get("out", 0)) > 0:
+                    tokens = {"in": int(u_rec["in"]), "cache": int(u_rec["cache"]), "out": int(u_rec["out"])}
                     cache_read_val = u_rec.get("cacheRead")
+                    cache_write_val = u_rec.get("cacheWrite")
+                    cache_write_1h_val = u_rec.get("cacheWrite1h")
                     cost_usd = u_rec.get("costUsd")
+                    rec_model = u_rec.get("model")
+                    if rec_model and (not model or model.strip().lower() == "claude"):
+                        model = rec_model
+                    if u_rec.get("trace"):
+                        sub_trace = list(u_rec["trace"])
                 elif in_tok or cache_tok or out_tok:
                     tokens = {"in": in_tok, "cache": cache_tok, "out": out_tok}
                     cache_read_val = cache_read_tok
+                    cache_write_val = cache_write_tok
+                    cache_write_1h_val = cache_write_1h_tok
                 if cost_usd is None and tokens is not None:
-                    cost_usd = rate_table.estimate_cost_usd(model, tokens)
+                    cost_usd = rate_table.estimate_cost_usd(
+                        model,
+                        tokens,
+                        cache_read=cache_read_val,
+                        cache_write=cache_write_val,
+                        cache_write_1h=cache_write_1h_val,
+                    )
+                    if cost_usd is None and rec_model and rec_model != model:
+                        cost_usd = rate_table.estimate_cost_usd(
+                            rec_model,
+                            tokens,
+                            cache_read=cache_read_val,
+                            cache_write=cache_write_val,
+                            cache_write_1h=cache_write_1h_val,
+                        )
+                if not sub_trace:
+                    sub_trace = _parse_claude_subagent_trace(read_path)
 
                 out_id = f"claude-sub-{sf.stem}"
                 outputs.append(
@@ -1293,7 +1433,7 @@ def _discover_claude_flows(
                         out_id,
                         "transcript",
                         sf.name,
-                        path=str(sf),
+                        path=str(read_path),
                         size=fsize,
                         by=sf.stem,
                         at=to_iso_utc(last_ts),
@@ -1301,13 +1441,13 @@ def _discover_claude_flows(
                     )
                 )
                 links = []
-                slink = make_session_link("claude", sid)
+                slink = make_session_link("claude", sub_key)
                 if slink:
                     links.append(slink)
 
                 s_iso = to_iso_utc(first_ts or last_ts)
                 e_iso = to_iso_utc(last_ts)
-                head_prompt = _read_head_user_prompt(sf)
+                head_prompt = _read_head_user_prompt(read_path)
                 agent = make_agent(
                     sf.stem,
                     sf.stem,
@@ -1322,7 +1462,7 @@ def _discover_claude_flows(
                     dur_s=compute_dur_s(s_iso, e_iso, is_running=False, now_ts=now_ts),
                     tokens=tokens,
                     cost_usd=cost_usd,
-                    trace=_parse_claude_subagent_trace(sf),
+                    trace=sub_trace,
                     last=_truncate(last_msg, 160),
                     links=links,
                     output_ids=[out_id],
@@ -1341,18 +1481,87 @@ def _discover_claude_flows(
                 sub_count = len(agents)
                 f_start = to_iso_utc(min(starts)) if starts else None
                 f_end = to_iso_utc(max(ends)) if ends else None
+                root_sid = parent_key if _UUID_RE.fullmatch(parent_key) else (first_parent_sid or parent_key)
+                if root_sid:
+                    tracked_claude_sids.add(root_sid)
+                local_parent_raw = files[0].parent.parent.parent / f"{root_sid}.jsonl"
+                tracked_local_parents.add(str(local_parent_raw))
+                cand_parent = _contained_read_path(local_parent_raw)
+                parent_jsonl = cand_parent if (cand_parent is not None and cand_parent.is_file()) else claude_map.get(root_sid)
+                if parent_jsonl is not None:
+                    tracked_local_parents.add(str(parent_jsonl))
+                root_u_rec, root_jpath = resolve_claude_usage(
+                    root_sid,
+                    usage_index=usage_index,
+                    claude_map=claude_map,
+                    explicit_path=parent_jsonl if (parent_jsonl is not None and parent_jsonl.is_file()) else None,
+                )
+                root_tokens = None
+                root_cache_read = None
+                root_cost_usd = None
+                root_model = None
+                if root_u_rec is not None and (root_u_rec.get("in", 0) + root_u_rec.get("cache", 0) + root_u_rec.get("out", 0)) > 0:
+                    root_tokens = {
+                        "in": int(root_u_rec["in"]),
+                        "cache": int(root_u_rec["cache"]),
+                        "out": int(root_u_rec["out"]),
+                    }
+                    root_cache_read = root_u_rec.get("cacheRead")
+                    root_model = root_u_rec.get("model")
+                    root_cost_usd = root_u_rec.get("costUsd")
+                    if root_cost_usd is None:
+                        root_cost_usd = rate_table.estimate_cost_usd(
+                            root_model,
+                            root_tokens,
+                            cache_read=root_u_rec.get("cacheRead"),
+                            cache_write=root_u_rec.get("cacheWrite"),
+                            cache_write_1h=root_u_rec.get("cacheWrite1h"),
+                        )
+                root_links = []
+                if _UUID_RE.fullmatch(root_sid) or root_jpath is not None or root_u_rec is not None:
+                    root_slink = make_session_link("claude", root_sid)
+                    if root_slink:
+                        root_links.append(root_slink)
+                root_out_ids = []
+                if root_jpath is not None and root_jpath.is_file():
+                    try:
+                        root_fsize = root_jpath.stat().st_size
+                    except OSError:
+                        root_fsize = None
+                    root_out_id = f"claude-root-{parent_key}"
+                    outputs.insert(
+                        0,
+                        make_output(
+                            root_out_id,
+                            "transcript",
+                            root_jpath.name,
+                            path=str(root_jpath),
+                            size=root_fsize,
+                            by=parent_key,
+                            at=f_end,
+                            body=None,
+                        ),
+                    )
+                    root_out_ids.append(root_out_id)
                 root_agent = make_agent(
                     parent_key,
                     f"Session {parent_key[:8]}",
                     parent=None,
                     role="root",
                     lab="anthropic",
+                    model=root_model,
                     provider="anthropic",
                     state="done",
                     started_at=f_start,
                     ended_at=f_end,
                     dur_s=compute_dur_s(f_start, f_end, is_running=False, now_ts=now_ts),
+                    tokens=root_tokens,
+                    cost_usd=root_cost_usd,
+                    links=root_links,
+                    output_ids=root_out_ids,
                 )
+                if root_tokens is not None and root_cache_read is not None:
+                    root_agent["cacheRead"] = root_cache_read
                 root_agent["_labelHint"] = {
                     "prompt": None,
                     "slug": None,
@@ -1374,7 +1583,24 @@ def _discover_claude_flows(
                 )
 
     if use_cache and claude_sig is not None:
-        _lru_set(_CLAUDE_FLOWS_CACHE, cache_key, (claude_sig, running_team_mtimes, flows), _FLOWS_CACHE_MAX)
+        claude_res = tuple(
+            (
+                sid,
+                str(claude_map[sid]) if sid in claude_map else None,
+                _stat_sig(claude_map[sid]) if sid in claude_map else None,
+            )
+            for sid in sorted(tracked_claude_sids)
+        )
+        local_parent_sigs = tuple(
+            (p, _stat_sig(Path(p)))
+            for p in sorted(tracked_local_parents)
+        )
+        _lru_set(
+            _CLAUDE_FLOWS_CACHE,
+            cache_key,
+            (claude_sig, claude_res, local_parent_sigs, running_team_mtimes, flows),
+            _FLOWS_CACHE_MAX,
+        )
 
     return flows
 

@@ -113,6 +113,6 @@ function nCard(g) {
   const lb = aLb(a), tk = aTk(a), last = a.result || a.last || (a.verdict ? '✓ ' + a.verdict : '');
   sPop(g, D_('nm', E(lb)) + (tk && tk !== lb ? D_('mist cl2', E(tk)) : '') + D_('mono mist fx', `${emb(a.lab, a.state)}${E(labN(a.lab))}${a.model ? ' · ' + E(a.model) : ''}`) +
     `<div class="fx" style="color:${isStop(a) ? C.bad : C.mist}">${sIc(a.state, stCol(a))}${E(stWord(a))}</div>` +
-    (a.durS != null || a.costUsd != null ? D_('mist', `${a.durS != null ? fDur(a.durS) + ' · ' : ''}${fUsd(a.costUsd, a.costEstimated)}`) : '') +
+    (a.durS != null || a.costUsd != null || a.usageDeduped ? D_('mist', `${a.durS != null ? fDur(a.durS) + ' · ' : ''}${a.costUsd == null && a.usageDeduped ? 'included in session' : fUsd(a.costUsd, a.costEstimated)}`) : '') +
     (last ? D_('cl2', E(last)) : '') + D_('ft', 'Click to open · o opens chat'), labC(a.lab));
 }

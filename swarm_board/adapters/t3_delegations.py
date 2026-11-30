@@ -16,8 +16,11 @@ from swarm_board import safety
 from swarm_board.schema import (
     RateTable,
     UsageIndex,
+    _safe_nonneg_int,
     compute_dur_s,
+    default_claude_root,
     default_t3_userdata_dir,
+    get_claude_jsonl_map,
     make_agent,
     make_flow,
     make_link,
@@ -26,6 +29,7 @@ from swarm_board.schema import (
     normalize_lab,
     normalize_state,
     parse_iso_ts,
+    resolve_claude_usage,
     to_iso_utc,
 )
 from .agy_swarms import default_brain_roots as _agy_default_brain_roots
@@ -35,6 +39,7 @@ DEFAULT_DB_PATH = _T3_USERDATA_DIR / "statev2.sqlite"
 DEFAULT_ENV_ID_PATH = _T3_USERDATA_DIR / "environment-id"
 DEFAULT_AGY_PROVIDERS_ROOT = _T3_USERDATA_DIR / "providers" / "antigravity"
 DEFAULT_GROK_SESSIONS_ROOT = Path.home() / ".grok" / "sessions"
+DEFAULT_CLAUDE_ROOT = default_claude_root()
 
 _DEFAULT_RATE_TABLE = RateTable()
 _DEFAULT_USAGE_INDEX = UsageIndex()
@@ -136,6 +141,20 @@ _PURE_UUID_RE = re.compile(
 _GENERIC_SLUG_TOKENS = frozenset(
     {"node", "command", "mcp", "delegated-task", "delegate-task"}
 )
+_NATIVE_TASK_ID_RE = re.compile(r"task(?:%3A|:)([A-Za-z0-9_-]+)$", re.IGNORECASE)
+
+
+def _is_claude_provider(provider: str | None, model: str | None = None) -> bool:
+    p = (provider or "").strip().lower()
+    m = (model or "").strip().lower()
+    return ("claude" in p) or ("anthropic" in p) or ("claude" in m)
+
+
+def _is_generic_model_name(model: str | None) -> bool:
+    if not isinstance(model, str):
+        return True
+    cleaned = model.strip().lower()
+    return not cleaned or cleaned == "claude"
 
 
 def _bound_hint(text: Any, limit: int = _LABEL_HINT_MAX_CHARS) -> str | None:
@@ -410,6 +429,7 @@ def _estimate_cost_fast(
     *,
     cache_read: int | None = None,
     cache_write: int | None = None,
+    cache_write_1h: int | None = None,
 ) -> float | None:
     """Delegate cost estimation to RateTable (which caches lookups and honors overrides)."""
     if not tokens or not model:
@@ -423,7 +443,41 @@ def _estimate_cost_fast(
         tokens,
         cache_read=cache_read,
         cache_write=cache_write,
+        cache_write_1h=cache_write_1h,
     )
+
+
+def _estimate_cost_with_fallback(
+    rate_table: RateTable,
+    primary_model: str | None,
+    fallback_model: str | None,
+    tokens: dict[str, int] | None,
+    *,
+    cache_read: int | None = None,
+    cache_write: int | None = None,
+    cache_write_1h: int | None = None,
+) -> tuple[float | None, str | None]:
+    """Estimate USD cost preferring non-generic models and falling back between primary and fallback."""
+    candidates: list[str] = []
+    for m in (primary_model, fallback_model):
+        if isinstance(m, str) and m.strip() and not _is_generic_model_name(m):
+            if m.strip() not in candidates:
+                candidates.append(m.strip())
+    for m in (primary_model, fallback_model):
+        if isinstance(m, str) and m.strip() and m.strip() not in candidates:
+            candidates.append(m.strip())
+    for cand in candidates:
+        cost = _estimate_cost_fast(
+            rate_table,
+            cand,
+            tokens,
+            cache_read=cache_read,
+            cache_write=cache_write,
+            cache_write_1h=cache_write_1h,
+        )
+        if cost is not None:
+            return cost, cand
+    return None, (candidates[0] if candidates else None)
 
 
 def _extract_result_files(
@@ -513,6 +567,8 @@ def _resolve_telemetry(
     usage_index: UsageIndex,
     brain_map: dict[str, Path],
     grok_map: dict[str, Path],
+    claude_map: dict[str, Path] | None = None,
+    turn_usage_fallback: dict[str, Any] | None = None,
 ) -> tuple[
     dict[str, int] | None,
     float | None,
@@ -533,76 +589,137 @@ def _resolve_telemetry(
     cost_estimated = True
     cache_read: int | None = None
 
-    if not native_id:
-        return tokens, cost_usd, trace, last_act, resolved_model, transcript_path, cost_estimated, cache_read
-
     prov_lower = (provider or "").strip().lower()
 
-    # 1. Antigravity: read transcript.jsonl (cached by mtime_ns + size).
-    if prov_lower in ("antigravity", "agy") or native_id in brain_map:
-        tr_path = brain_map.get(native_id)
-        if tr_path is not None:
-            transcript_path = tr_path
-            parsed = _parse_agy_transcript(tr_path)
-            if parsed is not None:
-                tokens = parsed["tokens"]
-                trace = parsed["trace"]
-                last_act = parsed["last"]
-                tr_model = parsed["model"]
-                if not resolved_model and tr_model:
-                    resolved_model = tr_model
-                if tokens is not None:
-                    cache_read = tokens["cache"]
-                    cost_usd = _estimate_cost_fast(rate_table, resolved_model, tokens)
-                    if cost_usd is None and tr_model and tr_model != resolved_model:
-                        cost_usd = _estimate_cost_fast(rate_table, tr_model, tokens)
+    if native_id:
+        # 1. Antigravity: read transcript.jsonl (cached by mtime_ns + size).
+        if prov_lower in ("antigravity", "agy") or native_id in brain_map:
+            tr_path = brain_map.get(native_id)
+            if tr_path is not None:
+                transcript_path = tr_path
+                parsed = _parse_agy_transcript(tr_path)
+                if parsed is not None:
+                    tokens = parsed["tokens"]
+                    trace = parsed["trace"]
+                    last_act = parsed["last"]
+                    tr_model = parsed["model"]
+                    if _is_generic_model_name(resolved_model) and tr_model:
+                        resolved_model = tr_model
+                    if tokens is not None:
+                        cache_read = tokens["cache"]
+                        cost_usd, _ = _estimate_cost_with_fallback(
+                            rate_table, resolved_model, tr_model, tokens
+                        )
 
-    # 2. Grok: check ~/.grok/sessions/*/<sid>/usage.json (has exact costUsdTicks).
-    if tokens is None and (prov_lower == "grok" or native_id in grok_map):
-        g_path = grok_map.get(native_id)
-        if g_path is not None:
-            parsed_g = _parse_grok_usage(g_path)
-            if parsed_g is not None:
-                tokens = parsed_g["tokens"]
-                if tokens is not None:
-                    cache_read = parsed_g["cacheRead"]
-                cost_usd = parsed_g["costUsd"]
+        # 2. Grok: check ~/.grok/sessions/*/<sid>/usage.json (has exact costUsdTicks).
+        if tokens is None and (prov_lower == "grok" or native_id in grok_map):
+            g_path = grok_map.get(native_id)
+            if g_path is not None:
+                parsed_g = _parse_grok_usage(g_path)
+                if parsed_g is not None:
+                    tokens = parsed_g["tokens"]
+                    if tokens is not None:
+                        cache_read = parsed_g["cacheRead"]
+                    cost_usd = parsed_g["costUsd"]
+                    if cost_usd is not None:
+                        cost_estimated = False
+                    if _is_generic_model_name(resolved_model) and parsed_g["model"]:
+                        resolved_model = parsed_g["model"]
+                    if cost_usd is None and tokens is not None:
+                        cost_usd, _ = _estimate_cost_with_fallback(
+                            rate_table,
+                            resolved_model,
+                            parsed_g["model"],
+                            tokens,
+                            cache_read=parsed_g["cacheRead"],
+                            cache_write=parsed_g["cacheWrite"],
+                        )
+
+        # 3. Claude: UsageIndex fast path (0 disk reads when up-to-date) + direct JSONL fallback for live/new/subagent runs.
+        if tokens is None and (_is_claude_provider(provider, model) or (claude_map and native_id in claude_map)):
+            rec_c, cl_path = resolve_claude_usage(
+                native_id,
+                usage_index=usage_index,
+                claude_map=claude_map,
+            )
+            if cl_path is not None and transcript_path is None:
+                transcript_path = cl_path
+            if rec_c is not None and (rec_c["in"] + rec_c["cache"] + rec_c["out"]) > 0:
+                tokens = {
+                    "in": rec_c["in"],
+                    "cache": rec_c["cache"],
+                    "out": rec_c["out"],
+                }
+                cache_read = rec_c.get("cacheRead")
+                rec_model = rec_c.get("model")
+                if _is_generic_model_name(resolved_model) and rec_model:
+                    resolved_model = rec_model
+                cost_usd = rec_c.get("costUsd")
                 if cost_usd is not None:
                     cost_estimated = False
-                if not resolved_model and parsed_g["model"]:
-                    resolved_model = parsed_g["model"]
-                if cost_usd is None and tokens is not None:
-                    cost_usd = _estimate_cost_fast(
+                else:
+                    cost_usd, est_model = _estimate_cost_with_fallback(
                         rate_table,
-                        resolved_model or parsed_g["model"],
+                        resolved_model,
+                        rec_model,
                         tokens,
-                        cache_read=parsed_g["cacheRead"],
-                        cache_write=parsed_g["cacheWrite"],
+                        cache_read=rec_c.get("cacheRead"),
+                        cache_write=rec_c.get("cacheWrite"),
+                        cache_write_1h=rec_c.get("cacheWrite1h"),
+                    )
+                    if est_model and _is_generic_model_name(resolved_model):
+                        resolved_model = est_model
+                if not trace and rec_c.get("trace"):
+                    trace = list(rec_c["trace"])
+
+        # 4. UsageIndex (Codex, Grok/other fallback).
+        if tokens is None:
+            rec = usage_index.get(native_id)
+            if rec is not None:
+                tokens = {
+                    "in": rec["in"],
+                    "cache": rec["cache"],
+                    "out": rec["out"],
+                }
+                cache_read = rec.get("cacheRead")
+                if _is_generic_model_name(resolved_model) and rec.get("model"):
+                    resolved_model = rec["model"]
+                cost_usd = rec.get("costUsd")
+                if cost_usd is not None:
+                    cost_estimated = False
+                else:
+                    cost_usd, _ = _estimate_cost_with_fallback(
+                        rate_table,
+                        resolved_model,
+                        rec.get("model"),
+                        tokens,
+                        cache_read=rec.get("cacheRead"),
+                        cache_write=rec.get("cacheWrite"),
+                        cache_write_1h=rec.get("cacheWrite1h"),
                     )
 
-    # 3. UsageIndex (Claude, Codex, Grok fallback).
-    if tokens is None:
-        rec = usage_index.get(native_id)
-        if rec is not None:
+    # 5. Last-resort SQLite provider_turns turnTokenUsage fallback when JSONL & UsageIndex are absent.
+    if tokens is None and turn_usage_fallback is not None:
+        if (turn_usage_fallback.get("in", 0) + turn_usage_fallback.get("cache", 0) + turn_usage_fallback.get("out", 0)) > 0:
             tokens = {
-                "in": rec["in"],
-                "cache": rec["cache"],
-                "out": rec["out"],
+                "in": int(turn_usage_fallback["in"]),
+                "cache": int(turn_usage_fallback["cache"]),
+                "out": int(turn_usage_fallback["out"]),
             }
-            cache_read = rec.get("cacheRead")
-            if not resolved_model and rec.get("model"):
-                resolved_model = rec["model"]
-            cost_usd = rec.get("costUsd")
-            if cost_usd is not None:
-                cost_estimated = False
-            else:
-                cost_usd = _estimate_cost_fast(
-                    rate_table,
-                    resolved_model or rec.get("model"),
-                    tokens,
-                    cache_read=rec.get("cacheRead"),
-                    cache_write=rec.get("cacheWrite"),
-                )
+            cache_read = turn_usage_fallback.get("cacheRead")
+            fb_model = turn_usage_fallback.get("model")
+            if _is_generic_model_name(resolved_model) and fb_model:
+                resolved_model = fb_model
+            cost_usd, est_model = _estimate_cost_with_fallback(
+                rate_table,
+                resolved_model,
+                fb_model,
+                tokens,
+                cache_read=turn_usage_fallback.get("cacheRead"),
+                cache_write=turn_usage_fallback.get("cacheWrite"),
+            )
+            if est_model and _is_generic_model_name(resolved_model):
+                resolved_model = est_model
 
     return tokens, cost_usd, trace, last_act, resolved_model, transcript_path, cost_estimated, cache_read
 
@@ -693,7 +810,8 @@ def _dedup_tree_usage(
     tok_key = (tuple(sorted(tokens.items())), cost_usd) if tokens is not None else None
     is_shared_native = bool(native_id and native_id in seen_native_ids)
     is_node_dup_usage = bool(
-        str(agent_id).startswith("node:")
+        not native_id
+        and str(agent_id).startswith("node:")
         and tok_key is not None
         and tok_key in seen_usage_keys
     )
@@ -949,6 +1067,48 @@ def _collect_t3_cache_sigs(
     return tr_sigs, grok_sigs
 
 
+def _collect_claude_resolutions_from_flows(
+    flows: list[dict[str, Any]],
+) -> tuple[tuple[str, str | None], ...]:
+    resolutions: dict[str, str | None] = {}
+    for f in flows:
+        agents = f.get("agents") or ()
+        out_by_agent: dict[str, tuple[str | None, str | None]] = {}
+        for o in f.get("outputs") or ():
+            if isinstance(o, dict) and o.get("kind") == "transcript":
+                nid = (o.get("meta") or {}).get("nativeId")
+                by = o.get("by")
+                path = o.get("path") if isinstance(o.get("path"), str) else None
+                if isinstance(nid, str) and nid and isinstance(by, str) and by:
+                    out_by_agent[by] = (nid, path)
+        for a in agents:
+            if not isinstance(a, dict) or a.get("usageDeduped"):
+                continue
+            if not (_is_claude_provider(a.get("provider"), a.get("model")) or a.get("lab") == "anthropic"):
+                continue
+            aid = a.get("id")
+            nid, cur_path = out_by_agent.get(aid, (None, None)) if isinstance(aid, str) else (None, None)
+            if not nid:
+                for lk in a.get("links") or ():
+                    if isinstance(lk, dict) and lk.get("kind") in ("resume", "session") and lk.get("id"):
+                        nid = str(lk["id"])
+                        break
+            if nid:
+                resolutions[nid] = cur_path
+    return tuple(sorted(resolutions.items()))
+
+
+def _claude_resolutions_changed(
+    resolutions: tuple[tuple[str, str | None], ...],
+    claude_root: Path,
+) -> bool:
+    """Return True if any Claude native ID gained, lost, or changed its resolved JSONL path."""
+    if not resolutions:
+        return False
+    cl_map = get_claude_jsonl_map(claude_root) if claude_root.is_dir() else {}
+    return any((str(cl_map[nid]) if nid in cl_map else None) != cur_p for nid, cur_p in resolutions)
+
+
 def discover_t3_flows(
     db_path: Path | None = None,
     *,
@@ -958,6 +1118,7 @@ def discover_t3_flows(
     usage_index: UsageIndex | None = None,
     brain_roots: list[Path] | None = None,
     grok_sessions_root: Path | None = None,
+    claude_root: Path | None = None,
     now_ts: float | None = None,
 ) -> list[dict[str, Any]]:
     """Discover recent T3 delegation trees and standalone live threads as normalized Flow objects."""
@@ -970,6 +1131,7 @@ def discover_t3_flows(
     ui = usage_index if usage_index is not None else _DEFAULT_USAGE_INDEX
     b_roots = _discover_brain_roots(brain_roots)
     g_root = grok_sessions_root if grok_sessions_root is not None else DEFAULT_GROK_SESSIONS_ROOT
+    cl_root = Path(claude_root) if claude_root is not None else DEFAULT_CLAUDE_ROOT
 
     use_cache = now_ts is None
     effective_now = now_ts if now_ts is not None else time.time()
@@ -980,6 +1142,7 @@ def discover_t3_flows(
         str(rt.path),
         str(ui.path),
         str(g_root),
+        str(cl_root),
         tuple(str(p) for p in b_roots),
     )
     wal_path = f"{resolved_db}-wal"
@@ -992,11 +1155,12 @@ def discover_t3_flows(
 
     cached = _lru_get(_T3_FLOWS_CACHE, cache_key) if use_cache else _MISSING
     if cached is not _MISSING:
-        c_fast_sig, c_meta_sig, c_watermark, c_tracked_roots, c_tr_sigs, c_grok_sigs, c_flows = cached
+        c_fast_sig, c_meta_sig, c_watermark, c_tracked_roots, c_tr_sigs, c_grok_sigs, c_claude_res, c_flows = cached
         if (
             c_fast_sig == fast_sig
             and all(_stat_mtime_size(p) == s for p, s in c_tr_sigs)
             and all(_stat_mtime_size(p) == s for p, s in c_grok_sigs)
+            and not _claude_resolutions_changed(c_claude_res, cl_root)
         ):
             return _refresh_running_durations(c_flows, effective_now)
 
@@ -1010,6 +1174,7 @@ def discover_t3_flows(
         run_cols = _table_columns(conn, "orchestration_v2_projection_runs")
         sub_cols = _table_columns(conn, "orchestration_v2_projection_subagents")
         pt_cols = _table_columns(conn, "orchestration_v2_projection_provider_threads")
+        pt_turn_cols = _table_columns(conn, "orchestration_v2_projection_provider_turns")
         proj_cols = _table_columns(conn, "projection_projects")
 
         live_runs_info, live_runs_sig = _fetch_live_runs(conn, run_cols)
@@ -1017,7 +1182,7 @@ def discover_t3_flows(
 
         # Tier-2 watermark check: skips full scan when WAL/DB moved due to unrelated writes.
         if cached is not _MISSING:
-            _, c_meta_sig, c_watermark, c_tracked_roots, c_tr_sigs, c_grok_sigs, c_flows = cached
+            _, c_meta_sig, c_watermark, c_tracked_roots, c_tr_sigs, c_grok_sigs, c_claude_res, c_flows = cached
             if c_meta_sig == meta_sig:
                 roots_wm = _query_roots_watermark(conn, thread_cols, c_tracked_roots)
                 watermark = (live_runs_sig, sub_count, sub_max_upd, roots_wm)
@@ -1025,11 +1190,12 @@ def discover_t3_flows(
                     watermark == c_watermark
                     and all(_stat_mtime_size(p) == s for p, s in c_tr_sigs)
                     and all(_stat_mtime_size(p) == s for p, s in c_grok_sigs)
+                    and not _claude_resolutions_changed(c_claude_res, cl_root)
                 ):
                     _lru_set(
                         _T3_FLOWS_CACHE,
                         cache_key,
-                        (fast_sig, meta_sig, watermark, c_tracked_roots, c_tr_sigs, c_grok_sigs, c_flows),
+                        (fast_sig, meta_sig, watermark, c_tracked_roots, c_tr_sigs, c_grok_sigs, c_claude_res, c_flows),
                         _T3_FLOWS_CACHE_MAX,
                     )
                     return _refresh_running_durations(c_flows, effective_now)
@@ -1059,13 +1225,14 @@ def discover_t3_flows(
                 _lru_set(
                     _T3_FLOWS_CACHE,
                     cache_key,
-                    (fast_sig, meta_sig, watermark, (), [], [], []),
+                    (fast_sig, meta_sig, watermark, (), [], [], (), []),
                     _T3_FLOWS_CACHE_MAX,
                 )
             return []
 
         brain_map = _get_brain_transcript_map(b_roots) if b_roots else {}
         grok_map = _get_grok_usage_map(g_root)
+        claude_map = get_claude_jsonl_map(cl_root) if cl_root.is_dir() else {}
 
         # 3. Load thread lineage + metadata for subagents AND live runs (and walk up ancestors).
         referenced_tids: set[str] = set(live_runs_info.keys())
@@ -1188,7 +1355,7 @@ def discover_t3_flows(
                 _lru_set(
                     _T3_FLOWS_CACHE,
                     cache_key,
-                    (fast_sig, meta_sig, watermark, (), [], [], []),
+                    (fast_sig, meta_sig, watermark, (), [], [], (), []),
                     _T3_FLOWS_CACHE_MAX,
                 )
             return []
@@ -1224,6 +1391,7 @@ def discover_t3_flows(
                     json_extract(payload_json, '$.role') AS role,
                     json_extract(payload_json, '$.model') AS model,
                     json_extract(payload_json, '$.modelSelection.model') AS ms_model,
+                    json_extract(payload_json, '$.nativeTaskRef.nativeId') AS task_native_id,
                     substr(json_extract(payload_json, '$.result'), 1, 400) AS result_snippet,
                     substr(json_extract(payload_json, '$.prompt'), 1, 360) AS prompt_head
                 FROM orchestration_v2_projection_subagents
@@ -1344,6 +1512,99 @@ def discover_t3_flows(
                             pt_native_by_tid[row["thread_id"]] = (nid, drv)
                         if row["provider_thread_id"] and row["provider_thread_id"] not in pt_native_by_ptid:
                             pt_native_by_ptid[row["provider_thread_id"]] = (nid, drv)
+
+        # Fetch aggregated provider_turns turnTokenUsage as last-resort fallback when JSONL/UsageIndex are absent.
+        turn_usage_by_ptid: dict[str, dict[str, Any]] = {}
+        turn_usage_by_tid: dict[str, dict[str, Any]] = {}
+        if pt_turn_cols and "payload_json" in pt_turn_cols and (selected_pt_ids or selected_thread_ids):
+            try:
+                seen_turn_ids: set[str] = set()
+                pt_acc: dict[str, list[Any]] = {}
+                tid_acc: dict[str, list[Any]] = {}
+
+                def _acc_turn_row(row: sqlite3.Row) -> None:
+                    turn_id = str(row["provider_turn_id"] or "")
+                    if turn_id:
+                        if turn_id in seen_turn_ids:
+                            return
+                        seen_turn_ids.add(turn_id)
+                    raw_ttu = row["ttu"]
+                    if not isinstance(raw_ttu, str) or not raw_ttu:
+                        return
+                    try:
+                        ttu = json.loads(raw_ttu)
+                    except ValueError:
+                        return
+                    if not isinstance(ttu, dict):
+                        return
+                    t_in_tot = _safe_nonneg_int(ttu.get("inputTokens"))
+                    t_cr = _safe_nonneg_int(ttu.get("cachedInputTokens"))
+                    t_cw = _safe_nonneg_int(ttu.get("cacheCreationTokens"))
+                    t_out = _safe_nonneg_int(ttu.get("outputTokens"))
+                    if t_in_tot is None or t_cr is None or t_cw is None or t_out is None:
+                        return
+                    t_in = max(0, t_in_tot - t_cr - t_cw)
+                    if not (t_in or t_cr or t_cw or t_out):
+                        return
+                    t_model = row["model"]
+                    if not isinstance(t_model, str) or not t_model.strip():
+                        models_arr = ttu.get("models")
+                        t_model = models_arr[0] if isinstance(models_arr, list) and models_arr else None
+                    weight = t_in + t_cr + t_cw + t_out + 1
+                    for bucket_map, key_val in ((pt_acc, row["provider_thread_id"]), (tid_acc, row["thread_id"])):
+                        if not key_val:
+                            continue
+                        b = bucket_map.get(key_val)
+                        if b is None:
+                            b = [0, 0, 0, 0, {}]
+                            bucket_map[key_val] = b
+                        b[0] += t_in
+                        b[1] += t_cr
+                        b[2] += t_cw
+                        b[3] += t_out
+                        if isinstance(t_model, str) and t_model.strip():
+                            b[4][t_model.strip()] = b[4].get(t_model.strip(), 0) + weight
+
+                for col_name, id_set in (
+                    ("provider_thread_id", selected_pt_ids),
+                    ("thread_id", selected_thread_ids),
+                ):
+                    if not id_set or col_name not in pt_turn_cols:
+                        continue
+                    id_list = list(id_set)
+                    for i in range(0, len(id_list), 400):
+                        chunk = id_list[i : i + 400]
+                        ph = ",".join("?" * len(chunk))
+                        for row in conn.execute(
+                            f"""
+                            SELECT
+                                provider_turn_id,
+                                provider_thread_id,
+                                thread_id,
+                                json_extract(payload_json, '$.model') AS model,
+                                json_extract(payload_json, '$.turnTokenUsage') AS ttu
+                            FROM orchestration_v2_projection_provider_turns
+                            WHERE {col_name} IN ({ph})
+                              AND json_extract(payload_json, '$.turnTokenUsage') IS NOT NULL
+                            """,
+                            chunk,
+                        ):
+                            _acc_turn_row(row)
+
+                for dst_map, src_acc in ((turn_usage_by_ptid, pt_acc), (turn_usage_by_tid, tid_acc)):
+                    for k_id, (s_in, s_cr, s_cw, s_out, m_weights) in src_acc.items():
+                        dom_m = max(m_weights.items(), key=lambda kv: (kv[1], kv[0]))[0] if m_weights else None
+                        dst_map[k_id] = {
+                            "in": s_in,
+                            "cache": s_cr + s_cw,
+                            "cacheRead": s_cr,
+                            "cacheWrite": s_cw,
+                            "out": s_out,
+                            "model": dom_m,
+                        }
+            except sqlite3.Error:
+                turn_usage_by_ptid = {}
+                turn_usage_by_tid = {}
 
         # Fetch full $.result ONLY for uncached selected trees' subagents (bounded LRU <=128 entries / 2 MB).
         db_ino = db_sig[0] if db_sig else 0
@@ -1468,6 +1729,12 @@ def discover_t3_flows(
         if not root_nid and root_info.get("active_provider_thread_id"):
             root_nid, root_drv = pt_native_by_ptid.get(root_info["active_provider_thread_id"], (None, None))
 
+        root_turn_fb = None
+        if root_info.get("active_provider_thread_id"):
+            root_turn_fb = turn_usage_by_ptid.get(root_info["active_provider_thread_id"])
+        if root_turn_fb is None:
+            root_turn_fb = turn_usage_by_tid.get(root_tid)
+
         root_tokens, root_cost, root_trace, root_last, root_res_model, root_tr_path, root_cost_est, root_cache_read = _resolve_telemetry(
             provider=root_drv or root_provider,
             model=root_model,
@@ -1476,9 +1743,12 @@ def discover_t3_flows(
             usage_index=ui,
             brain_map=brain_map,
             grok_map=grok_map,
+            claude_map=claude_map,
+            turn_usage_fallback=root_turn_fb,
         )
-        if not root_trace:
-            root_trace = turn_item_trace_by_tid.get(root_tid, [])
+        db_root_trace = turn_item_trace_by_tid.get(root_tid)
+        if db_root_trace:
+            root_trace = db_root_trace
 
         seen_native_ids: set[str] = set()
         seen_trace_native_ids: set[str] = set()
@@ -1504,6 +1774,11 @@ def discover_t3_flows(
             inid, idrv = pt_native_by_tid.get(itid, (None, None))
             if not inid and tinfo.get("active_provider_thread_id"):
                 inid, idrv = pt_native_by_ptid.get(tinfo["active_provider_thread_id"], (None, None))
+            iturn_fb = None
+            if tinfo.get("active_provider_thread_id"):
+                iturn_fb = turn_usage_by_ptid.get(tinfo["active_provider_thread_id"])
+            if iturn_fb is None:
+                iturn_fb = turn_usage_by_tid.get(itid)
             itok, icost, itrace, ilast, ires_model, itr_path, icost_est, icache_read = _resolve_telemetry(
                 provider=idrv or iprov,
                 model=imodel,
@@ -1512,6 +1787,8 @@ def discover_t3_flows(
                 usage_index=ui,
                 brain_map=brain_map,
                 grok_map=grok_map,
+                claude_map=claude_map,
+                turn_usage_fallback=iturn_fb,
             )
             itok, icost, i_deduped = _dedup_tree_usage(
                 agent_id=itid,
@@ -1526,8 +1803,10 @@ def discover_t3_flows(
                 itrace = []
             elif inid and inid in seen_trace_native_ids:
                 itrace = []
-            elif not itrace:
-                itrace = turn_item_trace_by_tid.get(itid, [])
+            else:
+                db_itrace = turn_item_trace_by_tid.get(itid)
+                if db_itrace:
+                    itrace = db_itrace
             if inid and itrace:
                 seen_trace_native_ids.add(inid)
             ilinks: list[dict[str, Any]] = []
@@ -1620,7 +1899,7 @@ def discover_t3_flows(
             ended_at = None if norm_state == "running" else (s["completed_at"] or s["updated_at"])
             dur_s = compute_dur_s(started_at, ended_at, is_running=(norm_state == "running"), now_ts=effective_now)
 
-            # Resolve native session ID via provider_thread_id or child_thread_id.
+            # Resolve native session ID via provider_thread_id, child_thread_id, or Claude provider_native task_native_id.
             native_id: str | None = None
             native_drv: str | None = None
             if s["provider_thread_id"] and s["provider_thread_id"] in pt_native_by_ptid:
@@ -1631,6 +1910,32 @@ def discover_t3_flows(
                 apt = cinfo["active_provider_thread_id"]
                 if apt in pt_native_by_ptid:
                     native_id, native_drv = pt_native_by_ptid[apt]
+            if not native_id and _is_claude_provider(prov, raw_model):
+                task_nid = s["task_native_id"] if "task_native_id" in s.keys() else None
+                if isinstance(task_nid, str) and task_nid.strip():
+                    cand: str | None = task_nid.strip()
+                elif s["origin"] == "provider_native" and isinstance(s["subagent_id"], str):
+                    m_task = _NATIVE_TASK_ID_RE.search(s["subagent_id"])
+                    cand = m_task.group(1) if m_task else None
+                else:
+                    cand = None
+                if cand:
+                    if not cand.startswith("agent-") and (
+                        f"agent-{cand}" in claude_map
+                        or ui.get(f"agent-{cand}") is not None
+                        or not _PURE_UUID_RE.match(cand)
+                    ):
+                        cand = f"agent-{cand}"
+                    native_id = cand
+                    native_drv = prov
+
+            sub_turn_fb = None
+            if s["provider_thread_id"]:
+                sub_turn_fb = turn_usage_by_ptid.get(s["provider_thread_id"])
+            if sub_turn_fb is None and cinfo and cinfo.get("active_provider_thread_id"):
+                sub_turn_fb = turn_usage_by_ptid.get(cinfo["active_provider_thread_id"])
+            if sub_turn_fb is None and ctid:
+                sub_turn_fb = turn_usage_by_tid.get(ctid)
 
             tokens, cost_usd, trace, last_act, resolved_model, tr_path, cost_est, cache_read = _resolve_telemetry(
                 provider=native_drv or prov,
@@ -1640,6 +1945,8 @@ def discover_t3_flows(
                 usage_index=ui,
                 brain_map=brain_map,
                 grok_map=grok_map,
+                claude_map=claude_map,
+                turn_usage_fallback=sub_turn_fb,
             )
             tokens, cost_usd, usage_deduped = _dedup_tree_usage(
                 agent_id=agent_id,
@@ -1654,8 +1961,10 @@ def discover_t3_flows(
                 trace = []
             elif native_id and native_id in seen_trace_native_ids:
                 trace = []
-            elif not trace and ctid and agent_id == ctid:
-                trace = turn_item_trace_by_tid.get(ctid, [])
+            elif ctid and agent_id == ctid:
+                db_sub_trace = turn_item_trace_by_tid.get(ctid)
+                if db_sub_trace:
+                    trace = db_sub_trace
             if native_id and trace:
                 seen_trace_native_ids.add(native_id)
 
@@ -1880,6 +2189,12 @@ def discover_t3_flows(
         if not root_nid and root_info.get("active_provider_thread_id"):
             root_nid, root_drv = pt_native_by_ptid.get(root_info["active_provider_thread_id"], (None, None))
 
+        root_turn_fb = None
+        if root_info.get("active_provider_thread_id"):
+            root_turn_fb = turn_usage_by_ptid.get(root_info["active_provider_thread_id"])
+        if root_turn_fb is None:
+            root_turn_fb = turn_usage_by_tid.get(root_tid)
+
         root_tokens, root_cost, root_trace, root_last, root_res_model, root_tr_path, root_cost_est, root_cache_read = _resolve_telemetry(
             provider=root_drv or root_provider,
             model=root_model,
@@ -1888,9 +2203,12 @@ def discover_t3_flows(
             usage_index=ui,
             brain_map=brain_map,
             grok_map=grok_map,
+            claude_map=claude_map,
+            turn_usage_fallback=root_turn_fb,
         )
-        if not root_trace:
-            root_trace = turn_item_trace_by_tid.get(root_tid, [])
+        db_root_trace = turn_item_trace_by_tid.get(root_tid)
+        if db_root_trace:
+            root_trace = db_root_trace
 
         root_state = normalize_state(standalone_live_status[root_tid])
         root_started = root_info.get("created_at") or standalone_live_requested_at.get(root_tid)
@@ -1974,13 +2292,14 @@ def discover_t3_flows(
 
     if use_cache:
         tr_sigs, grok_sigs = _collect_t3_cache_sigs(flows, grok_map)
+        claude_res = _collect_claude_resolutions_from_flows(flows)
         tracked_roots = tuple(dict.fromkeys(list(selected_roots) + list(standalone_live_roots)))
         roots_wm = _compute_roots_watermark_from_map(threads_by_id, thread_cols, tracked_roots)
         watermark = (live_runs_sig, sub_count, sub_max_upd, roots_wm)
         _lru_set(
             _T3_FLOWS_CACHE,
             cache_key,
-            (fast_sig, meta_sig, watermark, tracked_roots, tr_sigs, grok_sigs, flows),
+            (fast_sig, meta_sig, watermark, tracked_roots, tr_sigs, grok_sigs, claude_res, flows),
             _T3_FLOWS_CACHE_MAX,
         )
 
@@ -1996,6 +2315,7 @@ def discover_active_threads(
     usage_index: UsageIndex | None = None,
     brain_roots: list[Path] | None = None,
     grok_sessions_root: Path | None = None,
+    claude_root: Path | None = None,
     now_ts: float | None = None,
 ) -> list[dict[str, Any]]:
     """Discover live T3 threads and recent unsettled top-level threads (last 48h)."""
@@ -2008,6 +2328,7 @@ def discover_active_threads(
     ui = usage_index if usage_index is not None else _DEFAULT_USAGE_INDEX
     b_roots = _discover_brain_roots(brain_roots)
     g_root = grok_sessions_root if grok_sessions_root is not None else DEFAULT_GROK_SESSIONS_ROOT
+    cl_root = Path(claude_root) if claude_root is not None else DEFAULT_CLAUDE_ROOT
 
     use_cache = now_ts is None
     effective_now = float(now_ts) if now_ts is not None else time.time()
@@ -2019,6 +2340,7 @@ def discover_active_threads(
         str(rt.path),
         str(ui.path),
         str(g_root),
+        str(cl_root),
         tuple(str(p) for p in b_roots),
     )
     wal_path = f"{resolved_db}-wal"
@@ -2031,12 +2353,13 @@ def discover_active_threads(
 
     cached = _lru_get(_ACTIVE_THREADS_CACHE, cache_key) if use_cache else _MISSING
     if cached is not _MISSING:
-        c_fast_sig, c_meta_sig, c_watermark, c_tr_sigs, c_oldest_recent_ts, c_items = cached
+        c_fast_sig, c_meta_sig, c_watermark, c_tr_sigs, c_claude_res, c_oldest_recent_ts, c_items = cached
         window_ok = c_oldest_recent_ts is None or (effective_now - c_oldest_recent_ts) <= _ACTIVE_RECENT_WINDOW_S
         if (
             c_fast_sig == fast_sig
             and window_ok
             and all(_stat_mtime_size(p) == s for p, s in c_tr_sigs)
+            and not _claude_resolutions_changed(c_claude_res, cl_root)
         ):
             return _refresh_active_thread_durations(c_items, effective_now)
 
@@ -2060,24 +2383,26 @@ def discover_active_threads(
         watermark = (live_runs_sig, sub_count, sub_max_upd, threads_wm)
 
         if cached is not _MISSING:
-            _, c_meta_sig, c_watermark, c_tr_sigs, c_oldest_recent_ts, c_items = cached
+            _, c_meta_sig, c_watermark, c_tr_sigs, c_claude_res, c_oldest_recent_ts, c_items = cached
             window_ok = c_oldest_recent_ts is None or (effective_now - c_oldest_recent_ts) <= _ACTIVE_RECENT_WINDOW_S
             if (
                 c_meta_sig == meta_sig
                 and c_watermark == watermark
                 and window_ok
                 and all(_stat_mtime_size(p) == s for p, s in c_tr_sigs)
+                and not _claude_resolutions_changed(c_claude_res, cl_root)
             ):
                 _lru_set(
                     _ACTIVE_THREADS_CACHE,
                     cache_key,
-                    (fast_sig, meta_sig, watermark, c_tr_sigs, c_oldest_recent_ts, c_items),
+                    (fast_sig, meta_sig, watermark, c_tr_sigs, c_claude_res, c_oldest_recent_ts, c_items),
                     _ACTIVE_THREADS_CACHE_MAX,
                 )
                 return _refresh_active_thread_durations(c_items, effective_now)
 
         brain_map = _get_brain_transcript_map(b_roots) if b_roots else {}
         grok_map = _get_grok_usage_map(g_root)
+        claude_map = get_claude_jsonl_map(cl_root) if cl_root.is_dir() else {}
 
         thread_select = _thread_select_sql(thread_cols)
         threads_by_id: dict[str, dict[str, Any]] = {}
@@ -2159,7 +2484,7 @@ def discover_active_threads(
                 _lru_set(
                     _ACTIVE_THREADS_CACHE,
                     cache_key,
-                    (fast_sig, meta_sig, watermark, [], None, []),
+                    (fast_sig, meta_sig, watermark, [], (), None, []),
                     _ACTIVE_THREADS_CACHE_MAX,
                 )
             return []
@@ -2342,6 +2667,7 @@ def discover_active_threads(
     items: list[dict[str, Any]] = []
     tr_sigs: list[tuple[str, tuple[int, int] | None]] = []
     seen_tr: set[str] = set()
+    claude_res_map: dict[str, str | None] = {}
 
     for tid in included_ids:
         tinfo = threads_by_id.get(tid) or {}
@@ -2368,7 +2694,10 @@ def discover_active_threads(
             usage_index=ui,
             brain_map=brain_map,
             grok_map=grok_map,
+            claude_map=claude_map,
         )
+        if nid and _is_claude_provider(drv or prov, resolved_model or raw_model):
+            claude_res_map[nid] = str(tr_path) if tr_path is not None else None
         if tr_path is not None:
             trp_str = str(tr_path)
             if trp_str not in seen_tr:
@@ -2448,10 +2777,11 @@ def discover_active_threads(
     )
 
     if use_cache:
+        claude_res = tuple(sorted(claude_res_map.items()))
         _lru_set(
             _ACTIVE_THREADS_CACHE,
             cache_key,
-            (fast_sig, meta_sig, watermark, tr_sigs, oldest_recent_ts, items),
+            (fast_sig, meta_sig, watermark, tr_sigs, claude_res, oldest_recent_ts, items),
             _ACTIVE_THREADS_CACHE_MAX,
         )
 

@@ -492,6 +492,18 @@ def _canonical_session_ids(agent: dict[str, Any]) -> list[str]:
     return out
 
 
+def _verified_session_ids(agent: dict[str, Any]) -> list[str]:
+    out: list[str] = []
+    for lk in agent.get("links") or ():
+        if not isinstance(lk, dict):
+            continue
+        if lk.get("kind") in ("session", "resume"):
+            sid = lk.get("id")
+            if isinstance(sid, str) and sid.strip():
+                out.append(sid.strip())
+    return out
+
+
 def _agent_tool_calls(agent: dict[str, Any]) -> int:
     """Sum numeric tool-call counts from an agent's trace."""
     total = 0
@@ -619,7 +631,9 @@ class BoardRegistry:
         self._cached_flows: list[dict[str, Any]] = []
         self._flow_by_id: dict[str, dict[str, Any]] = {}
         self._cached_active_threads: list[dict[str, Any]] = []
-        self._enriched_flow_cache: dict[str, tuple[bytes, dict[str, Any]]] = {}
+        self._enriched_flow_cache: dict[
+            str, tuple[bytes, dict[str, Any], dict[str, Any], tuple[Any, ...]]
+        ] = {}
         self._cached_label_sig: tuple[int, float] = self._label_state_sig()
         self.last_errors: dict[str, str] = {}
 
@@ -697,6 +711,7 @@ class BoardRegistry:
                     usage_index=self.usage_index,
                     brain_roots=brain_roots,
                     grok_sessions_root=cfg.get("grok_sessions_root"),
+                    claude_root=cfg.get("claude_root"),
                     now_ts=now_ts,
                 )
                 if isinstance(flows, list):
@@ -753,9 +768,13 @@ class BoardRegistry:
             for flow in sorted_flows:
                 fid = str(flow.get("id") or "")
                 active_fids.add(fid)
-                fsig = _flow_enrich_sig(flow, label_sig)
                 cached = self._enriched_flow_cache.get(fid)
+                if cached is not None and cached[2] is flow and cached[3] == label_sig:
+                    enriched_flows.append(cached[1])
+                    continue
+                fsig = _flow_enrich_sig(flow, label_sig)
                 if cached is not None and cached[0] == fsig:
+                    self._enriched_flow_cache[fid] = (fsig, cached[1], flow, label_sig)
                     enriched_flows.append(cached[1])
                     continue
 
@@ -783,7 +802,7 @@ class BoardRegistry:
                 for agent in f_copy.get("agents") or ():
                     if isinstance(agent, dict):
                         agent.pop("_labelHint", None)
-                self._enriched_flow_cache[fid] = (fsig, f_copy)
+                self._enriched_flow_cache[fid] = (fsig, f_copy, flow, label_sig)
                 enriched_flows.append(f_copy)
 
             if len(self._enriched_flow_cache) > len(active_fids):
@@ -827,6 +846,7 @@ class BoardRegistry:
                     usage_index=self.usage_index,
                     brain_roots=brain_roots,
                     grok_sessions_root=cfg.get("grok_sessions_root"),
+                    claude_root=cfg.get("claude_root"),
                     now_ts=now_ts,
                 )
                 if isinstance(items, list):
@@ -1126,6 +1146,7 @@ class BoardRegistry:
             f_title = str(f.get("title") or f_id)[:40]
             f_harness = str(f.get("harness") or "")
             seen_in_flow_usage: set[tuple[tuple[tuple[str, int], ...], float | None]] = set()
+            seen_in_flow_session_sids: set[str] = set()
 
             for a in f.get("agents") or ():
                 if not isinstance(a, dict):
@@ -1135,6 +1156,7 @@ class BoardRegistry:
                 tok = a.get("tokens") if isinstance(a.get("tokens"), dict) else None
                 cost = a.get("costUsd")
                 sids = _canonical_session_ids(a)
+                session_sids = _verified_session_ids(a)
                 tok_key = (tuple(sorted((str(k), int(v or 0)) for k, v in tok.items())), cost) if tok is not None else None
 
                 is_dup = False
@@ -1143,12 +1165,18 @@ class BoardRegistry:
                 elif scope_norm == "all" and (tok is not None or cost is not None):
                     if any(sid in seen_cross_flow_sids and seen_cross_flow_sids[sid] != f_id for sid in sids):
                         is_dup = True
-                if not is_dup and tok_key is not None and a_id.startswith("node:") and tok_key in seen_in_flow_usage:
-                    is_dup = True
+                if not is_dup and (tok is not None or cost is not None):
+                    if session_sids:
+                        if any(sid in seen_in_flow_session_sids for sid in session_sids):
+                            is_dup = True
+                    elif tok_key is not None and a_id.startswith("node:") and tok_key in seen_in_flow_usage:
+                        is_dup = True
 
                 if not is_dup and (tok is not None or cost is not None):
                     if tok_key is not None:
                         seen_in_flow_usage.add(tok_key)
+                    for sid in session_sids:
+                        seen_in_flow_session_sids.add(sid)
                     if scope_norm == "all":
                         for sid in sids:
                             seen_cross_flow_sids.setdefault(sid, f_id)
