@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import sqlite3
+import threading
 import time
 from typing import Any
 
@@ -16,6 +17,8 @@ from swarm_board.schema import (
     UsageIndex,
     _UUID_RE,
     _safe_nonneg_int,
+    bound_brief,
+    build_agent_telemetry_quality,
     compute_dur_s,
     get_claude_jsonl_map,
     make_agent,
@@ -28,6 +31,7 @@ from swarm_board.schema import (
     normalize_state,
     parse_iso_ts,
     resolve_claude_usage,
+    resolve_effort,
     to_iso_utc,
 )
 
@@ -39,12 +43,15 @@ TAIL_READ_BYTES = 24_576
 _MISSING = object()
 _LRU_CACHE_MAX = 256
 _FLOWS_CACHE_MAX = 32
+_CACHE_LOCK = threading.RLock()
 
 _DEFAULT_RATE_TABLE = RateTable()
 _DEFAULT_USAGE_INDEX = UsageIndex()
 _CLAUDE_HEAD_CACHE: OrderedDict[str, tuple[int, int, str | None]] = OrderedDict()
 _GROK_EVENTS_TRACE_CACHE: OrderedDict[str, tuple[int, int, list[list[Any]]]] = OrderedDict()
+_GROK_EVENTS_DETAIL_CACHE: OrderedDict[str, tuple[int, int, tuple[list[list[Any]], list[dict[str, Any]], str | None]]] = OrderedDict()
 _CLAUDE_TRACE_CACHE: OrderedDict[str, tuple[int, int, list[list[Any]]]] = OrderedDict()
+_CLAUDE_SUB_DETAIL_CACHE: OrderedDict[str, tuple[int, int, tuple[list[list[Any]], list[dict[str, Any]]]]] = OrderedDict()
 _GROK_SESSION_CACHE: OrderedDict[tuple[Any, ...], tuple[Any, ...]] = OrderedDict()
 _GROK_FLOWS_CACHE: OrderedDict[tuple[Any, ...], tuple[Any, ...]] = OrderedDict()
 _CODEX_FLOWS_CACHE: OrderedDict[tuple[str, str], tuple[Any, ...]] = OrderedDict()
@@ -54,18 +61,20 @@ _TRUNCATED_CONTENT_RE = re.compile(r'"content"\s*:\s*"((?:\\.|[^"\\]){1,1024})')
 
 
 def _lru_get(cache: OrderedDict[Any, Any], key: Any) -> Any:
-    val = cache.get(key, _MISSING)
-    if val is not _MISSING:
-        cache.move_to_end(key)
-    return val
+    with _CACHE_LOCK:
+        val = cache.get(key, _MISSING)
+        if val is not _MISSING:
+            cache.move_to_end(key)
+        return val
 
 
 def _lru_set(cache: OrderedDict[Any, Any], key: Any, val: Any, max_size: int) -> None:
-    if key in cache:
-        cache.move_to_end(key)
-    cache[key] = val
-    while len(cache) > max_size:
-        cache.popitem(last=False)
+    with _CACHE_LOCK:
+        if key in cache:
+            cache.move_to_end(key)
+        cache[key] = val
+        while len(cache) > max_size:
+            cache.popitem(last=False)
 
 
 def _stat_sig(path: Path | str) -> tuple[int, int] | None:
@@ -115,22 +124,34 @@ def _refresh_running_durations(
     return out
 
 
-def _parse_grok_events_trace(path: Path) -> list[list[Any]]:
-    """Parse tool call counts from a Grok session events.jsonl, cached by (mtime_ns, size)."""
+def _parse_grok_events_details(
+    path: Path,
+) -> tuple[list[list[Any]], list[dict[str, Any]], str | None]:
+    """Parse tool counts, error events, and pending-approval phase from Grok events.jsonl."""
     key = str(path)
     try:
         st = path.stat()
     except OSError:
-        return []
-    cached = _lru_get(_GROK_EVENTS_TRACE_CACHE, key)
+        return [], [], None
+    cached = _lru_get(_GROK_EVENTS_DETAIL_CACHE, key)
     if cached is not _MISSING and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
         return cached[2]
 
     counts: Counter[str] = Counter()
+    error_buckets: dict[tuple[str, str], dict[str, Any]] = {}
+    pending_perm = False
+    turn_ended = False
     try:
         with path.open("r", encoding="utf-8", errors="replace") as fh:
             for line in fh:
-                if '"tool_started"' not in line and '"mcp_tool_call_started"' not in line:
+                if (
+                    '"tool_started"' not in line
+                    and '"mcp_tool_call_started"' not in line
+                    and '"error"' not in line
+                    and '"failed"' not in line
+                    and '"permission_' not in line
+                    and '"turn_ended"' not in line
+                ):
                     continue
                 try:
                     obj = json.loads(line)
@@ -138,36 +159,84 @@ def _parse_grok_events_trace(path: Path) -> list[list[Any]]:
                     continue
                 if not isinstance(obj, dict):
                     continue
-                if obj.get("type") not in ("tool_started", "mcp_tool_call_started"):
-                    continue
-                tname = obj.get("tool_name")
-                if isinstance(tname, str) and tname.strip():
-                    counts[tname.strip()] += 1
+                etype = str(obj.get("type") or "")
+                if etype in ("tool_started", "mcp_tool_call_started"):
+                    tname = obj.get("tool_name")
+                    if isinstance(tname, str) and tname.strip():
+                        counts[tname.strip()] += 1
+                elif etype == "permission_requested":
+                    pending_perm = True
+                elif etype in ("permission_resolved", "turn_ended"):
+                    pending_perm = False
+                    if etype == "turn_ended":
+                        turn_ended = True
+
+                err_val = obj.get("error")
+                outcome = str(obj.get("outcome") or "").lower()
+                if (
+                    "error" in etype.lower()
+                    or outcome == "failed"
+                    or (isinstance(err_val, str) and err_val.strip())
+                ):
+                    raw_msg = (
+                        err_val.strip()
+                        if isinstance(err_val, str) and err_val.strip()
+                        else str(obj.get("message") or obj.get("reason") or etype or "error")
+                    )
+                    short_msg = _truncate(raw_msg, 160) or "error"
+                    ekind = etype or ("turn_failed" if outcome == "failed" else "error")
+                    at_iso = to_iso_utc(parse_iso_ts(obj.get("ts") or obj.get("timestamp")))
+                    bkey = (ekind, short_msg)
+                    bucket = error_buckets.get(bkey)
+                    if bucket is None:
+                        error_buckets[bkey] = {
+                            "kind": ekind,
+                            "count": 1,
+                            "msg": short_msg,
+                            "message": short_msg,
+                            "at": at_iso,
+                        }
+                    else:
+                        bucket["count"] += 1
+                        if at_iso:
+                            bucket["at"] = at_iso
     except OSError:
-        return []
+        return [], [], None
 
     trace = [[name, count] for name, count in counts.most_common()]
-    _lru_set(_GROK_EVENTS_TRACE_CACHE, key, (st.st_mtime_ns, st.st_size, trace), _LRU_CACHE_MAX)
+    errors = sorted(error_buckets.values(), key=lambda e: (-e["count"], e["kind"]))
+    phase = "waiting_approval" if (pending_perm and not turn_ended) else None
+    result = (trace, errors, phase)
+    _lru_set(_GROK_EVENTS_DETAIL_CACHE, key, (st.st_mtime_ns, st.st_size, result), _LRU_CACHE_MAX)
+    return result
+
+
+def _parse_grok_events_trace(path: Path) -> list[list[Any]]:
+    """Parse tool call counts from a Grok session events.jsonl, cached by (mtime_ns, size)."""
+    trace, _, _ = _parse_grok_events_details(path)
     return trace
 
 
-def _parse_claude_subagent_trace(path: Path) -> list[list[Any]]:
-    """Parse tool_use counts from a Claude subagent JSONL, cached by (mtime_ns, size)."""
+def _parse_claude_subagent_details(path: Path) -> tuple[list[list[Any]], list[dict[str, Any]]]:
+    """Parse tool_use counts and is_error tool_result entries from a Claude subagent JSONL."""
     key = str(path)
     try:
         st = path.stat()
     except OSError:
-        return []
-    cached = _lru_get(_CLAUDE_TRACE_CACHE, key)
+        return [], []
+    cached = _lru_get(_CLAUDE_SUB_DETAIL_CACHE, key)
     if cached is not _MISSING and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
         return cached[2]
 
     counts: Counter[str] = Counter()
     seen_tool_ids: set[str] = set()
+    error_buckets: dict[str, dict[str, Any]] = {}
     try:
         with path.open("rb") as fh:
             for raw_line in fh:
-                if b'"tool_use"' not in raw_line:
+                has_tu = b'"tool_use"' in raw_line
+                has_err = b'"is_error"' in raw_line
+                if not has_tu and not has_err:
                     continue
                 try:
                     obj = json.loads(raw_line)
@@ -175,13 +244,16 @@ def _parse_claude_subagent_trace(path: Path) -> list[list[Any]]:
                     continue
                 if not isinstance(obj, dict):
                     continue
+                at_iso = to_iso_utc(parse_iso_ts(obj.get("timestamp") or obj.get("ts")))
                 msg = obj.get("message") if isinstance(obj.get("message"), dict) else {}
                 content = msg.get("content")
                 if isinstance(content, list):
                     for part in content:
+                        if not isinstance(part, dict):
+                            continue
+                        ptype = part.get("type")
                         if (
-                            isinstance(part, dict)
-                            and part.get("type") == "tool_use"
+                            ptype == "tool_use"
                             and isinstance(part.get("name"), str)
                             and part["name"].strip()
                         ):
@@ -191,12 +263,215 @@ def _parse_claude_subagent_trace(path: Path) -> list[list[Any]]:
                                     continue
                                 seen_tool_ids.add(tid)
                             counts[part["name"].strip()] += 1
+                        elif ptype == "tool_result" and part.get("is_error") is True:
+                            raw_c = part.get("content")
+                            if isinstance(raw_c, list):
+                                txt_parts = [
+                                    str(x.get("text") or "")
+                                    for x in raw_c
+                                    if isinstance(x, dict) and x.get("text")
+                                ]
+                                err_txt = " ".join(txt_parts)
+                            else:
+                                err_txt = str(raw_c or "")
+                            short_msg = _truncate(err_txt, 160) or "tool_error"
+                            b = error_buckets.get(short_msg)
+                            if b is None:
+                                error_buckets[short_msg] = {
+                                    "kind": "tool_error",
+                                    "count": 1,
+                                    "msg": short_msg,
+                                    "message": short_msg,
+                                    "at": at_iso,
+                                }
+                            else:
+                                b["count"] += 1
+                                if at_iso:
+                                    b["at"] = at_iso
     except OSError:
-        return []
+        return [], []
 
     trace = [[name, count] for name, count in counts.most_common()]
-    _lru_set(_CLAUDE_TRACE_CACHE, key, (st.st_mtime_ns, st.st_size, trace), _LRU_CACHE_MAX)
+    errors = sorted(error_buckets.values(), key=lambda e: (-e["count"], e["msg"]))
+    res = (trace, errors)
+    _lru_set(_CLAUDE_SUB_DETAIL_CACHE, key, (st.st_mtime_ns, st.st_size, res), _LRU_CACHE_MAX)
+    return res
+
+
+def _parse_claude_subagent_trace(path: Path) -> list[list[Any]]:
+    """Parse tool_use counts from a Claude subagent JSONL, cached by (mtime_ns, size)."""
+    trace, _ = _parse_claude_subagent_details(path)
     return trace
+
+
+def load_grok_events_segments(events_path: str | Path) -> list[dict[str, Any]]:
+    """Lazily extract event-sourced sub-turn execution segments from a Grok events.jsonl."""
+    p = Path(events_path)
+    if not p.is_file():
+        return []
+    segments: list[dict[str, Any]] = []
+    cur_kind: str | None = None
+    cur_start: float | None = None
+    cur_tool: str | None = None
+
+    def _close(end_ts: float) -> None:
+        nonlocal cur_kind, cur_start, cur_tool
+        if cur_kind is not None and cur_start is not None and end_ts > cur_start:
+            seg: dict[str, Any] = {
+                "kind": cur_kind,
+                "startTs": round(cur_start, 3),
+                "endTs": round(end_ts, 3),
+                "source": "event",
+            }
+            if cur_tool:
+                seg["label"] = cur_tool
+            segments.append(seg)
+        cur_kind = None
+        cur_start = None
+        cur_tool = None
+
+    try:
+        with p.open("r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(obj, dict):
+                    continue
+                ts = parse_iso_ts(obj.get("ts") or obj.get("timestamp"))
+                if ts is None:
+                    continue
+                etype = str(obj.get("type") or "")
+                if etype == "phase_changed":
+                    phase = str(obj.get("phase") or "").lower()
+                    new_kind = "model" if "model" in phase else ("tool" if "tool" in phase else "waiting")
+                    _close(ts)
+                    cur_kind = new_kind
+                    cur_start = ts
+                elif etype in ("tool_started", "mcp_tool_call_started"):
+                    _close(ts)
+                    cur_kind = "tool"
+                    cur_start = ts
+                    tn = obj.get("tool_name")
+                    cur_tool = str(tn).strip() if isinstance(tn, str) and tn.strip() else None
+                elif etype in ("tool_completed", "mcp_tool_call_completed"):
+                    if cur_kind == "tool":
+                        _close(ts)
+                elif etype == "permission_requested":
+                    _close(ts)
+                    cur_kind = "waiting"
+                    cur_start = ts
+                elif etype == "permission_resolved":
+                    if cur_kind == "waiting":
+                        _close(ts)
+                elif etype == "turn_ended":
+                    _close(ts)
+    except OSError:
+        return []
+    return segments
+
+
+def load_claude_jsonl_segments(
+    jsonl_path: str | Path,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Lazily extract derived sub-turn execution segments and per-message usage series from a Claude JSONL."""
+    p = Path(jsonl_path)
+    if not p.is_file():
+        return [], []
+    events: list[tuple[float, str, bool]] = []
+    usage_by_msg: OrderedDict[str, tuple[float, int, int, int]] = OrderedDict()
+    anon_idx = 0
+    try:
+        with p.open("rb") as fh:
+            for raw_line in fh:
+                try:
+                    obj = json.loads(raw_line)
+                except ValueError:
+                    continue
+                if not isinstance(obj, dict):
+                    continue
+                ts = parse_iso_ts(obj.get("timestamp") or obj.get("ts"))
+                if ts is None:
+                    continue
+                otype = str(obj.get("type") or "")
+                msg = obj.get("message") if isinstance(obj.get("message"), dict) else {}
+                role = str(msg.get("role") or otype or "")
+                content = msg.get("content")
+                has_tool_use = isinstance(content, list) and any(
+                    isinstance(part, dict) and part.get("type") == "tool_use"
+                    for part in content
+                )
+                has_tool_res = isinstance(content, list) and any(
+                    isinstance(part, dict) and part.get("type") == "tool_result"
+                    for part in content
+                )
+                events.append((ts, role, has_tool_use or has_tool_res))
+
+                usage = msg.get("usage")
+                if isinstance(usage, dict):
+                    u_in = _safe_nonneg_int(usage.get("input_tokens")) or 0
+                    u_cr = _safe_nonneg_int(usage.get("cache_read_input_tokens")) or 0
+                    u_cw = _safe_nonneg_int(usage.get("cache_creation_input_tokens")) or 0
+                    u_out = _safe_nonneg_int(usage.get("output_tokens")) or 0
+                    if u_in or u_cr or u_cw or u_out:
+                        mid = msg.get("id")
+                        rid = obj.get("requestId")
+                        if isinstance(mid, str) and mid:
+                            key = f"{mid}:{rid}" if isinstance(rid, str) and rid else mid
+                        else:
+                            anon_idx += 1
+                            key = f"anon:{anon_idx}"
+                        prev = usage_by_msg.get(key)
+                        tup = (ts, u_in, u_cr + u_cw, u_out)
+                        if prev is None or (u_in + u_cr + u_cw + u_out) >= (prev[1] + prev[2] + prev[3]):
+                            usage_by_msg[key] = tup
+    except OSError:
+        return [], []
+
+    usage_series = [
+        {
+            "at": to_iso_utc(ts),
+            "ts": round(ts, 3),
+            "in": u_in,
+            "cache": u_ca,
+            "out": u_out,
+        }
+        for ts, u_in, u_ca, u_out in sorted(usage_by_msg.values(), key=lambda x: x[0])
+    ]
+
+    if len(events) < 2:
+        return [], usage_series
+
+    events.sort(key=lambda e: e[0])
+    segments: list[dict[str, Any]] = []
+    for (t0, role0, has_tool0), (t1, role1, _) in zip(events, events[1:]):
+        if t1 <= t0:
+            continue
+        dt = t1 - t0
+        if role0 == "user" and has_tool0:
+            kind = "model" if role1 == "assistant" else ("waiting" if dt > 5.0 else "tool")
+        elif role0 == "assistant" and has_tool0:
+            kind = "tool"
+        elif role0 == "user":
+            kind = "model" if role1 == "assistant" else ("waiting" if dt > 5.0 else "model")
+        else:
+            kind = "waiting" if dt > 5.0 else "model"
+        if segments and segments[-1]["kind"] == kind and abs(segments[-1]["endTs"] - t0) < 0.05:
+            segments[-1]["endTs"] = round(t1, 3)
+        else:
+            segments.append(
+                {
+                    "kind": kind,
+                    "startTs": round(t0, 3),
+                    "endTs": round(t1, 3),
+                    "source": "gap",
+                }
+            )
+    return segments, usage_series
 
 
 def _bound_hint(text: Any, limit: int = 400) -> str | None:
@@ -453,9 +728,11 @@ def _parse_grok_session(
         }
 
     cost_usd: float | None = None
+    cost_estimated = True
     cost_ticks = usage_sess.get("costUsdTicks")
     if isinstance(cost_ticks, (int, float)) and cost_ticks > 0:
         cost_usd = round(float(cost_ticks) / GROK_COST_TICKS_PER_USD, 4)
+        cost_estimated = False
     elif tokens is not None:
         cost_usd = rate_table.estimate_cost_usd(
             model,
@@ -507,6 +784,12 @@ def _parse_grok_session(
     except OSError:
         chat_size = None
 
+    g_trace, g_errors, g_phase = (
+        _parse_grok_events_details(events_path) if events_path.is_file() else ([], [], None)
+    )
+    if state != "waiting" and g_phase == "waiting_approval":
+        g_phase = None
+
     parsed = {
         "sid": sid,
         "cwd": cwd,
@@ -522,8 +805,11 @@ def _parse_grok_session(
         "tokens": tokens,
         "cache_read": cache_read,
         "cost_usd": cost_usd,
+        "cost_estimated": cost_estimated,
         "model_calls": usage_sess.get("modelCalls"),
-        "trace": _parse_grok_events_trace(events_path) if events_path.is_file() else [],
+        "trace": g_trace,
+        "errors": g_errors,
+        "phase": g_phase,
         "last": _truncate(summary.get("last_turn_summary") or last_assistant, 160),
         "result": _truncate(last_assistant or summary.get("last_turn_summary"), 400),
         "chat_path": str(chat_path) if chat_path.is_file() else None,
@@ -678,6 +964,8 @@ def _discover_grok_flows(
                 if slink:
                     links.append(slink)
 
+                effort, effort_src = resolve_effort(s.get("reasoning_effort"), model=s["model"])
+                last_act_iso = to_iso_utc(s.get("updated_ts") or s.get("ref_mtime"))
                 agent = make_agent(
                     s["sid"],
                     s["title"],
@@ -692,14 +980,22 @@ def _discover_grok_flows(
                     dur_s=dur_s,
                     tokens=s["tokens"],
                     cost_usd=s["cost_usd"],
+                    errors=s.get("errors") or [],
                     trace=s.get("trace") or [],
                     last=s["last"],
                     result=s["result"],
                     links=links,
                     output_ids=out_ids,
+                    effort=effort,
+                    effort_source=effort_src,
+                    cost_estimated=bool(s.get("cost_estimated", True)),
+                    last_activity_at=last_act_iso,
+                    brief=bound_brief(s.get("session_summary"), 300),
+                    phase=s.get("phase"),
                 )
                 if s["tokens"] is not None:
                     agent["cacheRead"] = s["cache_read"]
+                agent["telemetryQuality"] = build_agent_telemetry_quality(agent, harness="grok")
                 raw_title = s["generated_title"] or (
                     _bound_hint(s["title"], 400)
                     if s["title"] != s["session_summary"]
@@ -712,6 +1008,10 @@ def _discover_grok_flows(
                     "rawTitle": raw_title,
                 }
                 agents.append(agent)
+
+            agents.sort(
+                key=lambda a: (parse_iso_ts(a.get("startedAt")) or 0.0, str(a.get("id") or ""))
+            )
 
             if len(cluster) == 1:
                 flow_title = first["title"]
@@ -873,10 +1173,14 @@ def _discover_codex_flows(
             u_rec = usage_index.get(tid)
             tokens: dict[str, int] | None = None
             cost_usd: float | None = None
+            cost_estimated = True
+            tokens_estimated = False
             if u_rec:
                 tokens = {"in": u_rec["in"], "cache": u_rec["cache"], "out": u_rec["out"]}
                 cost_usd = u_rec.get("costUsd")
-                if cost_usd is None:
+                if cost_usd is not None:
+                    cost_estimated = False
+                else:
                     cost_usd = rate_table.estimate_cost_usd(
                         model or u_rec.get("model"),
                         tokens,
@@ -885,6 +1189,7 @@ def _discover_codex_flows(
                     )
             elif r.get("tokens_used"):
                 tokens = {"in": int(r["tokens_used"]), "cache": 0, "out": 0}
+                tokens_estimated = True
                 cost_usd = rate_table.estimate_cost_usd(model, tokens)
 
             links = []
@@ -903,6 +1208,8 @@ def _discover_codex_flows(
 
             s_iso = to_iso_utc(c_ts)
             e_iso = to_iso_utc(u_ts)
+            effort, effort_src = resolve_effort(r.get("reasoning_effort"), model=model)
+            codex_brief = bound_brief(r.get("first_user_message") or r.get("preview"), 300)
             agent = make_agent(
                 tid,
                 name,
@@ -919,9 +1226,17 @@ def _discover_codex_flows(
                 cost_usd=cost_usd,
                 last=_truncate(r.get("preview") or r.get("first_user_message"), 160),
                 links=links,
+                effort=effort,
+                effort_source=effort_src,
+                cost_estimated=cost_estimated,
+                last_activity_at=e_iso,
+                brief=codex_brief,
             )
             if u_rec and tokens is not None and u_rec.get("cacheRead") is not None:
                 agent["cacheRead"] = u_rec["cacheRead"]
+            agent["telemetryQuality"] = build_agent_telemetry_quality(
+                agent, harness="codex", tokens_estimated=tokens_estimated
+            )
             agent["_labelHint"] = {
                 "prompt": _bound_hint(
                     r.get("first_user_message") or r.get("preview"),
@@ -932,6 +1247,14 @@ def _discover_codex_flows(
                 "rawTitle": _bound_hint(r.get("title") or r.get("name") or name, 400),
             }
             agents.append(agent)
+
+        agents.sort(
+            key=lambda a: (
+                0 if a.get("parent") is None else 1,
+                parse_iso_ts(a.get("startedAt")) or 0.0,
+                str(a.get("id") or ""),
+            )
+        )
 
         flow_title = str(
             (parent_row or members[0]).get("title")
@@ -1182,6 +1505,7 @@ def _discover_claude_flows(
             if rec_model and (not m_model or m_model.lower() == "claude"):
                 m_model = rec_model
             cost_usd = u_rec.get("costUsd") if u_rec else None
+            cost_estimated = False if cost_usd is not None else True
             if cost_usd is None and tokens is not None:
                 cost_usd = rate_table.estimate_cost_usd(
                     m_model,
@@ -1228,11 +1552,16 @@ def _discover_claude_flows(
                 running_team_mtimes.append(team_latest_mtime)
 
             s_iso = to_iso_utc(joined_ts)
+            team_end_iso = to_iso_utc(team_latest_mtime)
             dur_s = compute_dur_s(
                 s_iso,
-                None if m_state == "running" else to_iso_utc(team_latest_mtime),
+                None if m_state == "running" else team_end_iso,
                 is_running=(m_state == "running"),
                 now_ts=now_ts,
+            )
+            m_effort, m_effort_src = resolve_effort(
+                m.get("effort") or m.get("reasoningEffort"),
+                model=m_model,
             )
 
             agent = make_agent(
@@ -1245,15 +1574,21 @@ def _discover_claude_flows(
                 provider="anthropic",
                 state=m_state,
                 started_at=s_iso,
-                ended_at=None if m_state == "running" else to_iso_utc(team_latest_mtime),
+                ended_at=None if m_state == "running" else team_end_iso,
                 dur_s=dur_s,
                 tokens=tokens,
                 cost_usd=cost_usd,
                 last=last_task,
                 links=links,
+                effort=m_effort,
+                effort_source=m_effort_src,
+                cost_estimated=cost_estimated,
+                last_activity_at=team_end_iso,
+                brief=bound_brief(raw_task_desc or raw_last_task, 300),
             )
             if u_rec and tokens is not None and u_rec.get("cacheRead") is not None:
                 agent["cacheRead"] = u_rec["cacheRead"]
+            agent["telemetryQuality"] = build_agent_telemetry_quality(agent, harness="claude")
             agent["_labelHint"] = {
                 "prompt": _bound_hint(raw_task_desc, 360),
                 "slug": _bound_hint(m.get("agentType"), 400),
@@ -1261,6 +1596,14 @@ def _discover_claude_flows(
                 "rawTitle": _bound_hint(m_name, 400),
             }
             agents.append(agent)
+
+        agents.sort(
+            key=lambda a: (
+                0 if a.get("parent") is None else 1,
+                parse_iso_ts(a.get("startedAt")) or 0.0,
+                str(a.get("id") or ""),
+            )
+        )
 
         flows.append(
             make_flow(
@@ -1390,6 +1733,7 @@ def _discover_claude_flows(
                 cache_write_val: int | None = None
                 cache_write_1h_val: int | None = None
                 cost_usd: float | None = None
+                cost_estimated = True
                 rec_model: str | None = None
                 sub_trace: list[list[Any]] = []
                 if u_rec is not None and (u_rec.get("in", 0) + u_rec.get("cache", 0) + u_rec.get("out", 0)) > 0:
@@ -1398,6 +1742,8 @@ def _discover_claude_flows(
                     cache_write_val = u_rec.get("cacheWrite")
                     cache_write_1h_val = u_rec.get("cacheWrite1h")
                     cost_usd = u_rec.get("costUsd")
+                    if cost_usd is not None:
+                        cost_estimated = False
                     rec_model = u_rec.get("model")
                     if rec_model and (not model or model.strip().lower() == "claude"):
                         model = rec_model
@@ -1424,8 +1770,9 @@ def _discover_claude_flows(
                             cache_write=cache_write_val,
                             cache_write_1h=cache_write_1h_val,
                         )
+                parsed_sub_trace, sub_errors = _parse_claude_subagent_details(read_path)
                 if not sub_trace:
-                    sub_trace = _parse_claude_subagent_trace(read_path)
+                    sub_trace = parsed_sub_trace
 
                 out_id = f"claude-sub-{sf.stem}"
                 outputs.append(
@@ -1448,6 +1795,7 @@ def _discover_claude_flows(
                 s_iso = to_iso_utc(first_ts or last_ts)
                 e_iso = to_iso_utc(last_ts)
                 head_prompt = _read_head_user_prompt(read_path)
+                sub_effort, sub_effort_src = resolve_effort(None, model=model)
                 agent = make_agent(
                     sf.stem,
                     sf.stem,
@@ -1462,13 +1810,20 @@ def _discover_claude_flows(
                     dur_s=compute_dur_s(s_iso, e_iso, is_running=False, now_ts=now_ts),
                     tokens=tokens,
                     cost_usd=cost_usd,
+                    errors=sub_errors,
                     trace=sub_trace,
                     last=_truncate(last_msg, 160),
                     links=links,
                     output_ids=[out_id],
+                    effort=sub_effort,
+                    effort_source=sub_effort_src,
+                    cost_estimated=cost_estimated,
+                    last_activity_at=e_iso,
+                    brief=bound_brief(head_prompt, 300),
                 )
                 if tokens is not None and cache_read_val is not None:
                     agent["cacheRead"] = cache_read_val
+                agent["telemetryQuality"] = build_agent_telemetry_quality(agent, harness="claude")
                 agent["_labelHint"] = {
                     "prompt": head_prompt,
                     "slug": _bound_hint(sf.stem, 400),
@@ -1478,6 +1833,9 @@ def _discover_claude_flows(
                 agents.append(agent)
 
             if agents:
+                agents.sort(
+                    key=lambda a: (parse_iso_ts(a.get("startedAt")) or 0.0, str(a.get("id") or ""))
+                )
                 sub_count = len(agents)
                 f_start = to_iso_utc(min(starts)) if starts else None
                 f_end = to_iso_utc(max(ends)) if ends else None
@@ -1499,6 +1857,7 @@ def _discover_claude_flows(
                 root_tokens = None
                 root_cache_read = None
                 root_cost_usd = None
+                root_cost_est = True
                 root_model = None
                 if root_u_rec is not None and (root_u_rec.get("in", 0) + root_u_rec.get("cache", 0) + root_u_rec.get("out", 0)) > 0:
                     root_tokens = {
@@ -1509,7 +1868,9 @@ def _discover_claude_flows(
                     root_cache_read = root_u_rec.get("cacheRead")
                     root_model = root_u_rec.get("model")
                     root_cost_usd = root_u_rec.get("costUsd")
-                    if root_cost_usd is None:
+                    if root_cost_usd is not None:
+                        root_cost_est = False
+                    else:
                         root_cost_usd = rate_table.estimate_cost_usd(
                             root_model,
                             root_tokens,
@@ -1543,6 +1904,7 @@ def _discover_claude_flows(
                         ),
                     )
                     root_out_ids.append(root_out_id)
+                root_effort, root_effort_src = resolve_effort(None, model=root_model)
                 root_agent = make_agent(
                     parent_key,
                     f"Session {parent_key[:8]}",
@@ -1559,9 +1921,14 @@ def _discover_claude_flows(
                     cost_usd=root_cost_usd,
                     links=root_links,
                     output_ids=root_out_ids,
+                    effort=root_effort,
+                    effort_source=root_effort_src,
+                    cost_estimated=root_cost_est,
+                    last_activity_at=f_end,
                 )
                 if root_tokens is not None and root_cache_read is not None:
                     root_agent["cacheRead"] = root_cache_read
+                root_agent["telemetryQuality"] = build_agent_telemetry_quality(root_agent, harness="claude")
                 root_agent["_labelHint"] = {
                     "prompt": None,
                     "slug": None,
@@ -1658,6 +2025,16 @@ def _normalize_dropin_flow(raw: dict[str, Any], path: Path) -> dict[str, Any] | 
                 verdict=a.get("verdict"),
                 links=norm_links,
                 output_ids=a.get("outputIds") if isinstance(a.get("outputIds"), list) else None,
+                effort=a.get("effort"),
+                effort_source=a.get("effortSource"),
+                cost_estimated=a.get("costEstimated") if isinstance(a.get("costEstimated"), bool) else None,
+                cost_class=a.get("costClass"),
+                usage_included_in=a.get("usageIncludedIn"),
+                last_activity_at=a.get("lastActivityAt") or a.get("last_activity_at"),
+                brief=a.get("brief"),
+                after=a.get("after") if isinstance(a.get("after"), list) else None,
+                aliases=a.get("aliases") if isinstance(a.get("aliases"), list) else None,
+                phase=a.get("phase"),
             )
         )
 

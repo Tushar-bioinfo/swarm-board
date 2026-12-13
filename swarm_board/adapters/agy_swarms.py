@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import re
+import threading
 import time
 from typing import Any
 
@@ -15,6 +16,8 @@ from swarm_board import safety
 from swarm_board.schema import (
     RateTable,
     UsageIndex,
+    bound_brief,
+    build_agent_telemetry_quality,
     compute_dur_s,
     default_t3_userdata_dir,
     make_agent,
@@ -25,6 +28,7 @@ from swarm_board.schema import (
     normalize_lab,
     normalize_state,
     parse_iso_ts,
+    resolve_effort,
     to_iso_utc,
 )
 
@@ -38,6 +42,9 @@ _BOARD_CACHE_MAX = 128
 _PROJECT_ROOT_CACHE_MAX = 512
 _INLINE_FILE_CACHE_MAX = 256
 _SWARM_FLOW_CACHE_MAX = 128
+_SWARM_DIRS_CACHE_MAX = 32
+_SWARM_DIRS_CACHE_TTL_S = 5.0
+_CACHE_LOCK = threading.RLock()
 
 _MENTION_RE = re.compile(r"(?<![A-Za-z0-9_])@([a-zA-Z0-9][a-zA-Z0-9_-]*)")
 _SEQ_REF_RE = re.compile(r"(?<![A-Za-z0-9_])#(\d+)\b")
@@ -91,23 +98,26 @@ _BOARD_CACHE: OrderedDict[str, tuple[int, int, list[dict[str, Any]]]] = OrderedD
 _PROJECT_ROOT_CACHE: OrderedDict[str, str | None] = OrderedDict()
 _INLINE_FILE_CACHE: OrderedDict[str, tuple[int, int, str | None]] = OrderedDict()
 _SWARM_FLOW_CACHE: OrderedDict[str, tuple[Any, ...]] = OrderedDict()
+_SWARM_DIRS_CACHE: OrderedDict[str, tuple[tuple[int, int], list[Path]]] = OrderedDict()
 _DEFAULT_RATE_TABLE = RateTable()
 _DEFAULT_USAGE_INDEX = UsageIndex()
 
 
 def _lru_get(cache: OrderedDict[Any, Any], key: Any) -> Any:
-    val = cache.get(key, _MISSING)
-    if val is not _MISSING:
-        cache.move_to_end(key)
-    return val
+    with _CACHE_LOCK:
+        val = cache.get(key, _MISSING)
+        if val is not _MISSING:
+            cache.move_to_end(key)
+        return val
 
 
 def _lru_set(cache: OrderedDict[Any, Any], key: Any, val: Any, max_size: int) -> None:
-    if key in cache:
-        cache.move_to_end(key)
-    cache[key] = val
-    while len(cache) > max_size:
-        cache.popitem(last=False)
+    with _CACHE_LOCK:
+        if key in cache:
+            cache.move_to_end(key)
+        cache[key] = val
+        while len(cache) > max_size:
+            cache.popitem(last=False)
 
 
 def default_brain_roots() -> list[Path]:
@@ -686,6 +696,93 @@ def load_transcript_messages(
     return messages[-max_items:]
 
 
+def load_agy_transcript_segments(
+    transcript_path: str | Path,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Lazily extract derived sub-turn execution segments and per-step usage series from an AGY transcript."""
+    tp = Path(transcript_path)
+    if not tp.is_file():
+        return [], []
+    events: list[tuple[float, str, bool, bool]] = []
+    usage_series: list[dict[str, Any]] = []
+    try:
+        with tp.open("r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    step = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(step, dict):
+                    continue
+                ts = parse_iso_ts(step.get("created_at"))
+                if ts is None:
+                    continue
+                stype = str(step.get("type") or "")
+                tcs = step.get("tool_calls")
+                has_tc = isinstance(tcs, list) and len(tcs) > 0
+                is_wait = False
+                if has_tc:
+                    is_wait = all(
+                        isinstance(tc, dict) and tc.get("name") in ("swarm_wait", "swarm")
+                        for tc in tcs
+                    )
+                elif stype == "GENERIC" and "swarm_wait" in str(step.get("content") or ""):
+                    is_wait = True
+                events.append((ts, stype, has_tc, is_wait))
+
+                if stype == "PLANNER_RESPONSE":
+                    in_t = int(step.get("input_tokens") or 0)
+                    ca_t = int(step.get("cache_read_tokens") or 0)
+                    out_t = int(step.get("output_tokens") or 0)
+                    if in_t or ca_t or out_t:
+                        usage_series.append(
+                            {
+                                "at": to_iso_utc(ts),
+                                "ts": round(ts, 3),
+                                "in": in_t,
+                                "cache": ca_t,
+                                "out": out_t,
+                            }
+                        )
+    except OSError:
+        return [], []
+
+    if len(events) < 2:
+        return [], usage_series
+
+    events.sort(key=lambda e: e[0])
+    segments: list[dict[str, Any]] = []
+    for (t0, stype0, has_tc0, is_wait0), (t1, stype1, _, _) in zip(events, events[1:]):
+        if t1 <= t0:
+            continue
+        dt = t1 - t0
+        if is_wait0 and dt > 5.0:
+            kind = "waiting"
+        elif stype0 == "PLANNER_RESPONSE" and has_tc0 and stype1 == "GENERIC":
+            kind = "tool"
+        elif stype0 == "GENERIC":
+            kind = "waiting" if dt > 5.0 else "model"
+        elif stype0 in ("USER_INPUT", "SYSTEM_MESSAGE"):
+            kind = "waiting" if dt > 5.0 else "queued"
+        else:
+            kind = "model"
+        if segments and segments[-1]["kind"] == kind and abs(segments[-1]["endTs"] - t0) < 0.05:
+            segments[-1]["endTs"] = round(t1, 3)
+        else:
+            segments.append(
+                {
+                    "kind": kind,
+                    "startTs": round(t0, 3),
+                    "endTs": round(t1, 3),
+                    "source": "gap",
+                }
+            )
+    return segments, usage_series
+
+
 def load_swarm_output(
     flow: dict[str, Any],
     output_id: str,
@@ -1158,6 +1255,21 @@ def _build_swarm_flow(
             or (_truncate(last_post["text"], 160) if last_post else None)
         )
 
+        effort, effort_src = resolve_effort(
+            m_meta.get("effort") or m_meta.get("reasoning_effort"),
+            model=model,
+        )
+        act_cands = [
+            x
+            for x in (
+                tr["last_ts"] if tr else None,
+                last_post["ts"] if last_post else None,
+            )
+            if x is not None
+        ]
+        last_activity_at = to_iso_utc(max(act_cands)) if act_cands else None
+        brief_text = brief_by_member.get(m_name)
+
         agent = make_agent(
             m_name,
             m_name,
@@ -1179,16 +1291,20 @@ def _build_swarm_flow(
             result=result_text,
             links=member_links,
             output_ids=member_out_ids,
+            effort=effort,
+            effort_source=effort_src,
+            cost_estimated=cost_estimated,
+            last_activity_at=last_activity_at,
+            brief=bound_brief(brief_text, 300),
         )
-        # Attach brief cleanly for UI/inspector consumers.
-        brief_text = brief_by_member.get(m_name)
         if brief_text:
-            agent["brief"] = brief_text
+            agent["brief"] = bound_brief(brief_text, 300)
         if role in HELPER_ROLES:
             agent["isHelper"] = True
         agent["costEstimated"] = cost_estimated
         if tokens is not None and cache_read is not None:
             agent["cacheRead"] = cache_read
+        agent["telemetryQuality"] = build_agent_telemetry_quality(agent, harness="agy")
         plan_task = plan_tasks.get(m_name) or (
             _bound_hint(goal_str, 400) if role == "coordinator" else None
         )
@@ -1199,6 +1315,15 @@ def _build_swarm_flow(
             "rawTitle": _bound_hint(m_name, 400),
         }
         agents.append(agent)
+
+    # Enforce deterministic sibling ordering: coordinator first, workers by (startedAt ASC, id ASC), helpers by (startedAt ASC, id ASC).
+    agents.sort(
+        key=lambda a: (
+            0 if a.get("role") == "coordinator" else (2 if a.get("isHelper") or a.get("role") in HELPER_ROLES else 1),
+            parse_iso_ts(a.get("startedAt")) or 0.0,
+            str(a.get("id") or ""),
+        )
+    )
 
     # Prevent completed swarms from leaving the coordinator permanently stuck in `waiting`.
     def _is_coord_or_lead(ag: dict[str, Any]) -> bool:
@@ -1309,10 +1434,44 @@ def discover_swarms(
     for brain_dir in roots:
         if not brain_dir.is_dir():
             continue
+        swarm_dirs: list[Path] | None = None
+        dir_sig: tuple[int, int] | None = None
+        bkey = str(brain_dir)
         try:
-            swarm_dirs = sorted(brain_dir.glob("*/.system_generated/swarm"))
+            st = brain_dir.stat()
+            dir_sig = (st.st_mtime_ns, st.st_nlink)
         except OSError:
             continue
+        if use_cache:
+            now_mono = time.monotonic()
+            cached_dirs = _lru_get(_SWARM_DIRS_CACHE, bkey)
+            if (
+                cached_dirs is not _MISSING
+                and cached_dirs[0] == dir_sig
+                and (now_mono - cached_dirs[1]) < _SWARM_DIRS_CACHE_TTL_S
+            ):
+                swarm_dirs = cached_dirs[2]
+        if swarm_dirs is None:
+            found_dirs: list[Path] = []
+            try:
+                with os.scandir(brain_dir) as it:
+                    for entry in it:
+                        if not entry.is_dir():
+                            continue
+                        cand = os.path.join(entry.path, ".system_generated", "swarm")
+                        if os.path.isdir(cand):
+                            found_dirs.append(Path(cand))
+            except OSError:
+                continue
+            found_dirs.sort()
+            swarm_dirs = found_dirs
+            if use_cache:
+                _lru_set(
+                    _SWARM_DIRS_CACHE,
+                    bkey,
+                    (dir_sig, time.monotonic(), swarm_dirs),
+                    _SWARM_DIRS_CACHE_MAX,
+                )
         for swarm_dir in swarm_dirs:
             if not swarm_dir.is_dir():
                 continue

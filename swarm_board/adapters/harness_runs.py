@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import tempfile
+import threading
 import time
 from typing import Any
 
@@ -15,6 +16,8 @@ from ..safety import is_path_allowed
 from ..schema import (
     RateTable,
     UsageIndex,
+    bound_brief,
+    build_agent_telemetry_quality,
     get_claude_jsonl_map,
     make_agent,
     make_flow,
@@ -23,6 +26,7 @@ from ..schema import (
     normalize_lab,
     parse_iso_ts,
     resolve_claude_usage,
+    resolve_effort,
     to_iso_utc,
 )
 from .agy_swarms import default_brain_roots as _agy_default_brain_roots
@@ -69,6 +73,7 @@ _GROK_INDEX_TTL_S = 5.0
 _GROK_USAGE_FILE_CACHE_MAX = 256
 _LEDGER_PARSED_CACHE_MAX = 32
 _LEDGER_FLOWS_CACHE_MAX = 32
+_CACHE_LOCK = threading.RLock()
 
 _DEFAULT_RATE_TABLE = RateTable()
 _DEFAULT_USAGE_INDEX = UsageIndex()
@@ -81,18 +86,20 @@ _LEDGER_FLOWS_CACHE: OrderedDict[tuple[Any, ...], tuple[Any, ...]] = OrderedDict
 
 
 def _lru_get(cache: OrderedDict[Any, Any], key: Any) -> Any:
-    val = cache.get(key, _MISSING)
-    if val is not _MISSING:
-        cache.move_to_end(key)
-    return val
+    with _CACHE_LOCK:
+        val = cache.get(key, _MISSING)
+        if val is not _MISSING:
+            cache.move_to_end(key)
+        return val
 
 
 def _lru_set(cache: OrderedDict[Any, Any], key: Any, val: Any, max_size: int) -> None:
-    if key in cache:
-        cache.move_to_end(key)
-    cache[key] = val
-    while len(cache) > max_size:
-        cache.popitem(last=False)
+    with _CACHE_LOCK:
+        if key in cache:
+            cache.move_to_end(key)
+        cache[key] = val
+        while len(cache) > max_size:
+            cache.popitem(last=False)
 
 
 def _dir_latest_mtime(run_dir: Path) -> float | None:
@@ -965,6 +972,13 @@ def _parse_committee_dir(
             if response
             else ("Evaluating committee brief…" if state == "running" else None)
         )
+        c_effort, c_effort_src = resolve_effort(
+            (out_data.get("effort") if out_data else None)
+            or member.get("effort")
+            or route.get("effort"),
+            model=model,
+        )
+        c_last_act = to_iso_utc(ended_ts) if ended_ts is not None else None
 
         agent = make_agent(
             member_id,
@@ -988,10 +1002,18 @@ def _parse_committee_dir(
             verdict=verdict,
             links=links,
             output_ids=agent_output_ids,
+            effort=c_effort,
+            effort_source=c_effort_src,
+            cost_estimated=cost_estimated,
+            last_activity_at=c_last_act,
+            brief=bound_brief(brief_text or question, 300),
         )
         agent["costEstimated"] = cost_estimated
         if tokens is not None and cache_read is not None:
             agent["cacheRead"] = cache_read
+        agent["telemetryQuality"] = build_agent_telemetry_quality(
+            agent, harness="committee", timeline_segments="coarse_only"
+        )
         seat_parts = [f"Seat {seat_num}"]
         if role:
             seat_parts.append(str(role))
@@ -1341,7 +1363,15 @@ def _parse_orchestrate_dir(
                 {"message": str(out_data.get("error") or f"Exit status: {out_data.get('status')}")}
             )
 
-        parent_id = str(after[0]) if after else None
+        after_ids = [str(x).strip() for x in after if str(x).strip()]
+        parent_id = after_ids[0] if after_ids else None
+        o_effort, o_effort_src = resolve_effort(
+            (out_data.get("effort") if out_data else None)
+            or task.get("effort")
+            or route.get("effort"),
+            model=model,
+        )
+        o_last_act = to_iso_utc(ended_ts) if ended_ts is not None else None
         agent = make_agent(
             tid,
             f"{tid} · {title}",
@@ -1363,10 +1393,19 @@ def _parse_orchestrate_dir(
             result=response if isinstance(response, str) else None,
             links=links,
             output_ids=agent_output_ids,
+            effort=o_effort,
+            effort_source=o_effort_src,
+            cost_estimated=cost_estimated,
+            last_activity_at=o_last_act,
+            brief=bound_brief(brief_head or goal, 300),
+            after=after_ids,
         )
         agent["costEstimated"] = cost_estimated
         if tokens is not None and cache_read is not None:
             agent["cacheRead"] = cache_read
+        agent["telemetryQuality"] = build_agent_telemetry_quality(
+            agent, harness="orchestrate", timeline_segments="coarse_only"
+        )
         plan_task_str = (
             f"{title} — {goal}"
             if (goal and title and str(goal).strip() not in title)
@@ -1578,6 +1617,8 @@ def _parse_sessions_ledger(
             if sess_link is not None:
                 links.append(sess_link)
 
+            l_effort, l_effort_src = resolve_effort(rec.get("effort"), model=model)
+            l_ts_iso = to_iso_utc(ts)
             agent = make_agent(
                 f"run-{idx}-{sid[:8]}",
                 f"{model or cli or 'agent'} ({role})",
@@ -1586,16 +1627,24 @@ def _parse_sessions_ledger(
                 model=model,
                 provider=cli,
                 state="done",
-                started_at=to_iso_utc(ts),
-                ended_at=to_iso_utc(ts),
+                started_at=l_ts_iso,
+                ended_at=l_ts_iso,
                 tokens=tokens,
                 cost_usd=cost_usd,
                 trace=trace,
                 links=links,
+                effort=l_effort,
+                effort_source=l_effort_src,
+                cost_estimated=cost_estimated,
+                last_activity_at=l_ts_iso,
+                brief=bound_brief(rec.get("prompt") or rec.get("task"), 300),
             )
             agent["costEstimated"] = cost_estimated
             if tokens is not None and cache_read is not None:
                 agent["cacheRead"] = cache_read
+            agent["telemetryQuality"] = build_agent_telemetry_quality(
+                agent, harness="delegate", timeline_segments="coarse_only"
+            )
             hint_parts = [
                 p
                 for p in (

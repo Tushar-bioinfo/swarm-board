@@ -9,14 +9,17 @@ Read-only local viewer for multi-agent runs, agent telemetry, file citations, me
 
 ## 1. Open or launch the board (default)
 
-1. Run [board.sh](./scripts/board.sh) from the skill folder:
+1. Run [board.sh](./scripts/board.sh) from the skill folder (Night theme is the default; pass `--theme day` for warm paper light mode, `--theme nocturne` for deep cobalt blue mode, or `--theme night` to explicitly force Night):
    ```bash
    ./scripts/board.sh ensure
+   ./scripts/board.sh ensure --theme day
+   ./scripts/board.sh ensure --theme nocturne
    ```
    It reuses or spawns the detached server and prints JSON, e.g.:
    ```json
-   {"ok": true, "host": "127.0.0.1", "port": 18420, "url": "http://127.0.0.1:18420", "local_url": "http://127.0.0.1:18420", "pid": 12345, "started": true, "open_in_preview": true}
+   {"ok": true, "host": "127.0.0.1", "port": 18420, "url": "http://100.73.34.46:18420", "local_url": "http://127.0.0.1:18420", "pid": 12345, "started": true, "theme": "night", "open_in_preview": false}
    ```
+   When `--theme day` or `--theme nocturne` is passed, `?theme=<theme>` is appended to both `url` and `local_url` so it opens in that theme immediately even against an already-running Night server. Persistent default theme can also be set via `SWARM_BOARD_THEME=night|day|nocturne` or `"theme": "night"|"day"|"nocturne"` in `~/.config/swarm-board/config.json`.
 2. Route the URL based on `open_in_preview` and `host`:
    - If `open_in_preview` is `false` or `host` is not `127.0.0.1` (for example, a remote VM serving over Tailscale): **do not auto-call `preview_open`** (unless the user explicitly asks to open it inside T3 Preview) and do not launch a browser on the VM/host. Always return **both** links in your reply: the primary Tailscale `url` (for the Mac browser, e.g. `http://100.73.34.46:18420`) **and** the VM loopback `local_url` (`http://127.0.0.1:<port>`) so the user can check it on the VM when needed.
    - Otherwise (`open_in_preview` is `true` and `host` is `127.0.0.1`): if running inside T3 Code with `preview_open` available, open the returned port in the embedded preview panel:

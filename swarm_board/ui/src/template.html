@@ -1,32 +1,60 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-theme="night">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Multi-agent board</title>
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap">
+<meta name="color-scheme" content="dark light">
+<title>Swarm Board</title>
 <style>
 /*CSS*/
 </style>
 </head>
 <body>
-<div class="app" id="app" data-w="wide">
-  <header class="fbar" id="fbar"></header>
-  <div class="filt" id="filt"></div>
-  <section class="spage" id="statsPage" hidden></section>
-  <section class="apage" id="activePage" hidden></section>
-  <section class="fhead" id="fhead"></section>
-  <div class="cols" id="cols">
-    <div class="left" id="left">
-      <section class="fr mapfr" id="mapfr"></section>
-      <section class="fr outs" id="outs"></section>
-    </div>
-    <div class="fsplit" id="split" role="separator" aria-orientation="vertical" aria-label="Resize columns" tabindex="0" aria-valuemin="0" aria-valuemax="100"><span class="fgrip"></span></div>
-    <div class="side" id="side"></div>
+<div id="grain" aria-hidden="true"></div>
+<header id="hdr">
+  <button id="wfBtn" class="wf" aria-haspopup="listbox" aria-expanded="false" title="Switch workflow (W)"><span class="ldot"></span><b id="wfName">Loading…</b><span class="caretd">▾</span></button>
+  <nav class="lenses" aria-label="Lenses">
+    <button data-lens="map" title="Map (1)"><span>Map</span></button>
+    <button data-lens="ledger" title="Ledger (2)"><span>Ledger</span></button>
+    <button data-lens="res" title="Resources (3)"><span>Resources</span></button>
+  </nav>
+  <div class="hr-r">
+    <button id="srchBtn" class="qk" title="Search (/)" aria-label="Search">/</button>
+    <button id="needBtn" class="need" hidden title="Next that needs you (N)"><span id="needN">0</span><em>need you</em></button>
+    <span id="conn" class="conn" role="status"></span>
+    <button id="themeBtn" class="qk" aria-label="Switch theme" title="Theme: Night / Day / Nocturne (T)"></button>
   </div>
-</div>
-<div class="vpop" id="vpop" role="tooltip"></div>
+</header>
+<main id="stage">
+  <section id="lensMap" class="lens" aria-label="Map">
+    <svg id="art" role="group" aria-label="Agent map" tabindex="-1"><g id="world"></g></svg>
+    <p id="mapEmpty" class="empty" hidden></p>
+    <nav id="crumb" aria-label="Drill-down path" hidden></nav>
+    <footer id="mapFoot">
+      <div class="legend" id="legend" aria-label="Legend"></div>
+      <div id="gauges" aria-label="Live gauges"></div>
+      <div class="fr">
+        <div id="mapStat" class="stat"></div>
+        <div class="pills">
+          <button id="pillTable" class="pill" data-act="table" aria-pressed="false" title="Book table (L)"><span>Table</span><kbd>L</kbd></button>
+          <button id="pillStill" class="pill" data-act="still" title="Motion (S)"><span>Calm</span></button>
+          <button class="pill" data-act="reset" title="Reset view (R)"><span>Reset</span><kbd>R</kbd></button>
+        </div>
+      </div>
+    </footer>
+  </section>
+  <section id="lensLedger" class="lens scroll" aria-label="Ledger" hidden></section>
+  <section id="lensRes" class="lens scroll" aria-label="Resources" hidden></section>
+  <aside id="dock" aria-label="Inspector"></aside>
+</main>
+<div id="tray" aria-label="Compare"></div>
+<div id="gloss" role="tooltip"></div>
+<svg id="leader" aria-hidden="true"></svg>
+<div id="switch" class="pop" hidden></div>
+<div id="cmd" class="pop cmdp" hidden></div>
+<div id="reader" hidden></div>
+<div id="toast" role="status" aria-live="polite"></div>
+<div id="demoTag" hidden title="Built-in showcase data: open through the board server for live workflows">Demo</div>
 <script>
 /*JS*/
 </script>

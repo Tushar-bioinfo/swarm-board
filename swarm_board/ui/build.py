@@ -2,6 +2,7 @@
 """Assemble swarm_board/ui/src/* into self-contained swarm_board/ui/index.html."""
 from __future__ import annotations
 
+import gzip
 import os
 import re
 import sys
@@ -11,29 +12,28 @@ sys.dont_write_bytecode = True
 UI_DIR = os.path.dirname(os.path.abspath(__file__))
 SRC_DIR = os.path.join(UI_DIR, "src")
 OUT_PATH = os.path.join(UI_DIR, "index.html")
-SIZE_LIMIT = 153_600
+SIZE_LIMIT = 307_200
+# 120 KB: the two hover-card fonts (src/fonts.css, base64 woff2) cost about 27 KB gzipped
+GZIP_SIZE_LIMIT = 122_880
+# split literals so this file does not itself contain the tokens it bans
+FORBIDDEN = ("/ho" + "me/", "window." + "__DATA", "http://fonts.googleapis.com", "https://fonts.googleapis.com")
 
-CSS_FILES = ["style.css", "style2.css", "style3.css", "style4.css"]
+CSS_FILES = ["fonts.css", "base.css", "views.css"]
 JS_FILES = [
     "core.js",
+    "marks.js",
+    "model.js",
+    "demo.js",
     "live.js",
-    "bar.js",
     "md.js",
-    "tokens.js",
-    "tokens2.js",
+    "growth.js",
     "map.js",
-    "layouts.js",
-    "layouts2.js",
-    "mapcards.js",
+    "card.js",
+    "inspector.js",
     "reader.js",
-    "find.js",
-    "compare.js",
-    "views.js",
-    "views2.js",
-    "stats.js",
-    "stats2.js",
-    "ui.js",
-    "events.js",
+    "ledger.js",
+    "resources.js",
+    "app.js",
 ]
 
 _REGEX_PREV_KEYWORDS = frozenset(
@@ -351,15 +351,25 @@ def build() -> tuple[str, dict[str, int]]:
     html = tpl.replace("/*CSS*/", css).replace(
         "/*JS*/", '(function(){"use strict";\n' + js + "\n})();"
     )
-    html_bytes = len(html.encode("utf-8"))
+    encoded = html.encode("utf-8")
+    html_bytes = len(encoded)
+    gzip_bytes = len(gzip.compress(encoded, compresslevel=9, mtime=0))
     if html_bytes >= SIZE_LIMIT:
         raise RuntimeError(
             f"Built index.html is {html_bytes} B, exceeding budget {SIZE_LIMIT} B"
         )
+    if gzip_bytes >= GZIP_SIZE_LIMIT:
+        raise RuntimeError(
+            f"Built index.html is {gzip_bytes} B gzipped, exceeding budget {GZIP_SIZE_LIMIT} B"
+        )
+    hits = [tok for tok in FORBIDDEN if tok in html]
+    if hits:
+        raise RuntimeError(f"Built index.html contains forbidden strings: {hits}")
     with open(OUT_PATH, "w", encoding="utf-8") as fh:
         fh.write(html)
     return OUT_PATH, {
         "total_bytes": html_bytes,
+        "gzip_bytes": gzip_bytes,
         "css_bytes": len(css.encode("utf-8")),
         "js_bytes": len(js.encode("utf-8")),
         "tpl_bytes": len(tpl.encode("utf-8")),
@@ -370,9 +380,11 @@ def build() -> tuple[str, dict[str, int]]:
 def main() -> int:
     out_path, stats = build()
     headroom = SIZE_LIMIT - stats["total_bytes"]
+    gz_headroom = GZIP_SIZE_LIMIT - stats["gzip_bytes"]
     print(
         f"wrote {out_path}\n"
         f"  index.html: {stats['total_bytes']} B (limit {SIZE_LIMIT} B, headroom {headroom} B)\n"
+        f"  gzipped:    {stats['gzip_bytes']} B (limit {GZIP_SIZE_LIMIT} B, headroom {gz_headroom} B)\n"
         f"  css: {stats['css_bytes']} B · js: {stats['js_bytes']} B · tpl: {stats['tpl_bytes']} B "
         f"(raw src: {stats['raw_bytes']} B)"
     )

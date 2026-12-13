@@ -32,6 +32,38 @@ _EFFORT_SUFFIX_RE = re.compile(
     r"-(?:low|medium|high|xhigh|max|ultra|ultrathink|fast|build)$",
     re.IGNORECASE,
 )
+_EFFORT_MODEL_SUFFIX_RE = re.compile(
+    r"-(low|medium|high|xhigh|max|ultra|ultrathink)$",
+    re.IGNORECASE,
+)
+_NON_EFFORT_MODEL_SUFFIX_RE = re.compile(
+    r"codex-max$",
+    re.IGNORECASE,
+)
+_BRIEF_SECRET_TOKEN_RE = re.compile(
+    r"(?:\bsk-(?:proj-|ant-)?[A-Za-z0-9_-]{12,}\b"
+    r"|\b(?:ghp|gho|ghu|ghs|github_pat)_[A-Za-z0-9_]{12,}\b"
+    r"|\bAIza[0-9A-Za-z_-]{20,}\b"
+    r"|\bAKIA[0-9A-Z]{16}\b"
+    r"|\bxox[baprs]-[A-Za-z0-9-]{12,}\b"
+    r"|\bBearer\s+[A-Za-z0-9._~+/=-]{16,})"
+)
+_BRIEF_SECRET_ASSIGN_RE = re.compile(
+    r"(\b[A-Z0-9_]*(?:API_KEY|SECRET|TOKEN|PASSWORD|PASSWD)\s*=\s*)([^\s'\"`]+|\"[^\"]*\"|'[^']*')",
+    re.IGNORECASE,
+)
+_VALID_EFFORTS = frozenset({"low", "medium", "high", "xhigh", "max"})
+_EFFORT_ALIAS_MAP: dict[str, str] = {
+    "med": "medium",
+    "minimal": "low",
+    "ultra": "max",
+    "ultrathink": "max",
+    "extra_high": "xhigh",
+    "extra-high": "xhigh",
+}
+_EFFORT_OPTION_KEYS = frozenset(
+    {"reasoningeffort", "effort", "thought_level", "thinkinglevel", "reasoning_effort"}
+)
 
 _MODEL_COST_ALIASES: dict[str, str] = {
     "gemini-pro-orchestrator-neon": "gemini-4-neon",
@@ -465,6 +497,794 @@ def to_iso_utc(ts: float | None) -> str | None:
     )
 
 
+def normalize_effort(raw: Any) -> str | None:
+    """Normalize reasoning effort values into canonical {low, medium, high, xhigh, max} or None."""
+    if not isinstance(raw, str):
+        return None
+    s = raw.strip().lower()
+    if not s:
+        return None
+    s = _EFFORT_ALIAS_MAP.get(s, s)
+    return s if s in _VALID_EFFORTS else None
+
+
+def extract_effort_from_options(options_raw: Any) -> str | None:
+    """Extract normalized reasoning effort from T3 modelSelection.options list or dict."""
+    opts = options_raw
+    if isinstance(opts, str):
+        s = opts.strip()
+        if not s:
+            return None
+        try:
+            opts = json.loads(s)
+        except ValueError:
+            return None
+    if isinstance(opts, list):
+        for item in opts:
+            if not isinstance(item, dict):
+                continue
+            oid = str(item.get("id") or item.get("name") or "").strip().lower()
+            if oid in _EFFORT_OPTION_KEYS:
+                eff = normalize_effort(item.get("value"))
+                if eff is not None:
+                    return eff
+        return None
+    if isinstance(opts, dict):
+        for k, v in opts.items():
+            if str(k).strip().lower() in _EFFORT_OPTION_KEYS:
+                eff = normalize_effort(v)
+                if eff is not None:
+                    return eff
+    return None
+
+
+def extract_effort_from_model(model: str | None) -> str | None:
+    """Extract effort suffix encoded inside a model slug (e.g. gemini-4-neon-high -> high)."""
+    if not isinstance(model, str):
+        return None
+    slug = model.strip()
+    if not slug or _NON_EFFORT_MODEL_SUFFIX_RE.search(slug):
+        return None
+    m = _EFFORT_MODEL_SUFFIX_RE.search(slug)
+    if not m:
+        return None
+    return normalize_effort(m.group(1))
+
+
+def resolve_effort(
+    config_effort: Any = None,
+    *,
+    model: str | None = None,
+    options_raw: Any = None,
+) -> tuple[str | None, str]:
+    """Resolve (effort, effortSource) strictly from config, modelSelection options, or model suffix."""
+    eff = normalize_effort(config_effort)
+    if eff is not None:
+        return eff, "config"
+    eff = extract_effort_from_options(options_raw)
+    if eff is not None:
+        return eff, "config"
+    eff = extract_effort_from_model(model)
+    if eff is not None:
+        return eff, "model_suffix"
+    return None, "unavailable"
+
+
+def bound_brief(text: Any, limit: int = 300) -> str | None:
+    """Return a whitespace-normalized, secret-scrubbed brief bounded to at most `limit` chars."""
+    if not isinstance(text, str):
+        return None
+    cleaned = " ".join(text.strip().split())
+    if not cleaned:
+        return None
+    cleaned = _BRIEF_SECRET_ASSIGN_RE.sub(r"\1[REDACTED]", cleaned)
+    cleaned = _BRIEF_SECRET_TOKEN_RE.sub("[REDACTED]", cleaned)
+    if len(cleaned) <= limit:
+        return cleaned
+    return cleaned[: max(1, limit - 1)].rstrip() + "…"
+
+
+def classify_agent_span(
+    started_at: Any,
+    ended_at: Any,
+    dur_s: Any,
+    state: str | None,
+    last_activity_at: Any = None,
+) -> tuple[str, bool]:
+    """Classify an agent's timing span as (spanQuality, spanInferred)."""
+    norm_state = normalize_state(state)
+    t0 = parse_iso_ts(started_at)
+    has_start = t0 is not None
+    has_end = parse_iso_ts(ended_at) is not None
+    last_act_ts = parse_iso_ts(last_activity_at)
+    has_dur = (
+        isinstance(dur_s, (int, float))
+        and not isinstance(dur_s, bool)
+        and math.isfinite(float(dur_s))
+        and float(dur_s) >= 0.0
+    )
+    if has_start and has_end:
+        return "measured", False
+    if has_start and norm_state in ("running", "waiting", "queued"):
+        return "open_live", False
+    if has_start and norm_state == "stale":
+        if last_act_ts is not None and t0 is not None and last_act_ts >= t0:
+            return "start_only", True
+        return "start_only", True
+    if has_start and has_dur:
+        return "measured", False
+    if has_start:
+        return "start_only", True
+    if has_end and has_dur:
+        return "inferred", True
+    return "none", True
+
+
+def build_agent_telemetry_quality(
+    agent: dict[str, Any],
+    *,
+    harness: str = "",
+    timeline_segments: str | None = None,
+    usage_series: str | None = None,
+    tokens_estimated: bool = False,
+) -> dict[str, str]:
+    """Build explicit per-channel telemetryQuality contract for an Agent."""
+    tok = agent.get("tokens")
+    if tok is not None:
+        tok_q = "estimated" if tokens_estimated else "measured"
+    else:
+        tok_q = "unavailable"
+
+    cc = agent.get("costClass")
+    if cc not in ("measured", "priced", "none"):
+        if agent.get("costUsd") is None:
+            cc = "none"
+        elif agent.get("costEstimated") is False:
+            cc = "measured"
+        else:
+            cc = "priced"
+    cost_q = "measured" if cc == "measured" else ("estimated" if cc == "priced" else "unavailable")
+
+    sq = agent.get("spanQuality")
+    if sq not in ("measured", "open_live", "start_only", "inferred", "none"):
+        sq, _ = classify_agent_span(
+            agent.get("startedAt"),
+            agent.get("endedAt"),
+            agent.get("durS"),
+            agent.get("state"),
+            agent.get("lastActivityAt"),
+        )
+    timing_q = (
+        "measured"
+        if sq in ("measured", "open_live")
+        else ("estimated" if sq in ("start_only", "inferred") else "unavailable")
+    )
+
+    esrc = agent.get("effortSource")
+    reason_q = (
+        "measured"
+        if esrc == "config"
+        else ("estimated" if esrc == "model_suffix" else "unavailable")
+    )
+
+    h = (harness or "").strip().lower()
+    if timeline_segments is not None:
+        seg_q = timeline_segments
+    elif sq == "none":
+        seg_q = "unavailable"
+    elif h in ("t3", "grok"):
+        seg_q = "measured"
+    elif h in ("agy", "claude"):
+        seg_q = "derived"
+    else:
+        seg_q = "coarse_only"
+
+    if usage_series is not None:
+        us_q = usage_series
+    elif h in ("t3", "agy", "claude"):
+        us_q = "measured" if tok is not None else "unavailable"
+    else:
+        us_q = "spread_estimated" if (tok is not None or agent.get("costUsd") is not None) else "unavailable"
+
+    return {
+        "tokens": tok_q,
+        "cost": cost_q,
+        "timing": timing_q,
+        "reasoning": reason_q,
+        "timelineSegments": seg_q,
+        "usageSeries": us_q,
+    }
+
+
+def build_flow_telemetry_quality(flow: dict[str, Any]) -> dict[str, str]:
+    """Aggregate per-agent telemetryQuality cleanly onto the Flow level."""
+    harness = str(flow.get("harness") or "")
+    agents = [a for a in (flow.get("agents") or ()) if isinstance(a, dict)]
+    if not agents:
+        return {
+            "tokens": "unavailable",
+            "cost": "unavailable",
+            "timing": "unavailable",
+            "reasoning": "unavailable",
+            "timelineSegments": "unavailable",
+            "usageSeries": "unavailable",
+        }
+    per_agent = [
+        a.get("telemetryQuality")
+        if isinstance(a.get("telemetryQuality"), dict)
+        else build_agent_telemetry_quality(a, harness=harness)
+        for a in agents
+    ]
+
+    def _agg_basic(key: str) -> str:
+        vals = {q.get(key) for q in per_agent if q.get(key) and q.get(key) != "unavailable"}
+        if not vals:
+            return "unavailable"
+        if vals == {"measured"}:
+            return "measured"
+        return "estimated"
+
+    seg_vals = {
+        q.get("timelineSegments")
+        for q in per_agent
+        if q.get("timelineSegments") and q.get("timelineSegments") != "unavailable"
+    }
+    if not seg_vals:
+        seg_out = "unavailable"
+    elif "measured" in seg_vals:
+        seg_out = "measured"
+    elif "derived" in seg_vals:
+        seg_out = "derived"
+    else:
+        seg_out = "coarse_only"
+
+    us_vals = {
+        q.get("usageSeries")
+        for q in per_agent
+        if q.get("usageSeries") and q.get("usageSeries") != "unavailable"
+    }
+    if not us_vals:
+        us_out = "unavailable"
+    elif us_vals == {"measured"}:
+        us_out = "measured"
+    else:
+        us_out = "spread_estimated"
+
+    return {
+        "tokens": _agg_basic("tokens"),
+        "cost": _agg_basic("cost"),
+        "timing": _agg_basic("timing"),
+        "reasoning": _agg_basic("reasoning"),
+        "timelineSegments": seg_out,
+        "usageSeries": us_out,
+    }
+
+
+def union_duration(intervals: list[tuple[float, float]]) -> float:
+    """Compute exact union duration in seconds over a list of [start, end] intervals."""
+    if not intervals:
+        return 0.0
+    valid = [(float(a), float(b)) for a, b in intervals if b > a]
+    if not valid:
+        return 0.0
+    valid.sort()
+    total = 0.0
+    lo, hi = valid[0]
+    for a, b in valid[1:]:
+        if a <= hi:
+            if b > hi:
+                hi = b
+        else:
+            total += hi - lo
+            lo, hi = a, b
+    return total + (hi - lo)
+
+
+def _agent_verified_session_keys(agent: dict[str, Any]) -> list[str]:
+    out: list[str] = []
+    for lk in agent.get("links") or ():
+        if not isinstance(lk, dict):
+            continue
+        if lk.get("kind") in ("session", "resume"):
+            sid = lk.get("id")
+            if isinstance(sid, str) and sid.strip():
+                out.append(sid.strip())
+    return out
+
+
+def _agent_rollup_interval(
+    agent: dict[str, Any],
+    now: float,
+) -> tuple[tuple[float, float] | None, tuple[float, float] | None, str, bool]:
+    """Return (active_interval, span_interval, span_quality, span_inferred) without inventing 1s stubs."""
+    t0 = parse_iso_ts(agent.get("startedAt"))
+    end_ts = parse_iso_ts(agent.get("endedAt"))
+    last_act_ts = parse_iso_ts(agent.get("lastActivityAt"))
+    d_raw = agent.get("durS")
+    d = (
+        float(d_raw)
+        if isinstance(d_raw, (int, float))
+        and not isinstance(d_raw, bool)
+        and math.isfinite(float(d_raw))
+        and float(d_raw) >= 0.0
+        else None
+    )
+    state = normalize_state(agent.get("state"))
+
+    if t0 is not None and end_ts is not None:
+        raw_span = max(0.0, end_ts - t0)
+        if d is not None:
+            if d <= raw_span + 1e-6:
+                lo = max(t0, end_ts - d) if end_ts >= t0 else t0
+                active_iv = (lo, lo + d)
+                span_iv = (t0, max(end_ts, lo + d))
+            else:
+                active_iv = (t0, t0 + d)
+                span_iv = (t0, max(end_ts, t0 + d))
+        else:
+            hi = max(t0, end_ts)
+            active_iv = (t0, hi)
+            span_iv = (t0, hi)
+        return active_iv, span_iv, "measured", False
+
+    if t0 is not None and state in ("running", "waiting", "queued"):
+        hi = max(t0, now)
+        iv = (t0, hi)
+        return iv, iv, "open_live", False
+
+    if t0 is not None and state == "stale":
+        if last_act_ts is not None and last_act_ts >= t0:
+            iv = (t0, last_act_ts)
+            return iv, iv, "start_only", True
+        return None, None, "start_only", True
+
+    if t0 is not None and d is not None:
+        iv = (t0, t0 + d)
+        return iv, iv, "measured", False
+
+    if t0 is not None and last_act_ts is not None and last_act_ts >= t0:
+        iv = (t0, last_act_ts)
+        return iv, iv, "start_only", True
+
+    if t0 is None and end_ts is not None and d is not None:
+        iv = (end_ts - d, end_ts)
+        return iv, iv, "inferred", True
+
+    if t0 is not None:
+        return None, None, "start_only", True
+
+    return None, None, "none", True
+
+
+def _rollup_tool_calls(agent: dict[str, Any]) -> int:
+    total = 0
+    for item in agent.get("trace") or ():
+        if (
+            isinstance(item, (list, tuple))
+            and len(item) >= 2
+            and isinstance(item[1], (int, float))
+            and not isinstance(item[1], bool)
+        ):
+            total += max(0, int(item[1]))
+    return total
+
+
+def compute_flow_rollups(
+    flow: dict[str, Any],
+    now_ts: float | None = None,
+) -> dict[str, Any]:
+    """Compute exact zero-double-counting hierarchical rollups on flow and every agent."""
+    now = float(now_ts) if now_ts is not None else time.time()
+    agents = [a for a in (flow.get("agents") or ()) if isinstance(a, dict)]
+    if not agents:
+        empty_bucket = {
+            "tokens": {"in": 0, "cache": 0, "cacheRead": 0, "out": 0},
+            "costUsd": 0.0,
+            "costClass": "none",
+            "toolCalls": 0,
+            "agentCount": 0,
+            "ratedCount": 0,
+            "tokenRatedCount": 0,
+            "timedCount": 0,
+            "dedupedCount": 0,
+            "runningCount": 0,
+            "waitingCount": 0,
+            "queuedCount": 0,
+            "staleCount": 0,
+            "doneCount": 0,
+            "errorCount": 0,
+            "unackedErrorCount": 0,
+            "agentTimeS": 0.0,
+            "activeWallS": 0.0,
+            "spanS": 0.0,
+            "parallelism": 1.0,
+            "billedElsewhereCount": 0,
+            "billedElsewhereOwners": [],
+            "isPartialCost": False,
+            "isPartialTime": False,
+            "maxDepth": 0,
+        }
+        flow["rollup"] = empty_bucket
+        return empty_bucket
+
+    by_id: dict[str, dict[str, Any]] = {}
+    order_ids: list[str] = []
+    for idx, ag in enumerate(agents):
+        aid = str(ag.get("id") or f"__anon_{idx}")
+        if aid not in by_id:
+            by_id[aid] = ag
+            order_ids.append(aid)
+
+    # 1. Build cycle-free tree adjacency and BFS depths.
+    children_by_id: dict[str, list[str]] = {aid: [] for aid in order_ids}
+    parent_by_id: dict[str, str | None] = {}
+    roots: list[str] = []
+    for aid in order_ids:
+        ag = by_id[aid]
+        raw_p = ag.get("parent")
+        p = str(raw_p) if raw_p is not None and str(raw_p) in by_id and str(raw_p) != aid else None
+        parent_by_id[aid] = p
+        if p is not None:
+            children_by_id[p].append(aid)
+        else:
+            roots.append(aid)
+
+    # Break any cycles defensively so post-order traversal always terminates and covers all nodes.
+    depths: dict[str, int] = {}
+    queue: list[str] = list(roots)
+    for r in roots:
+        depths[r] = 0
+    q_idx = 0
+    while q_idx < len(queue):
+        cur = queue[q_idx]
+        q_idx += 1
+        d = depths[cur]
+        for ch in children_by_id[cur]:
+            if ch not in depths:
+                depths[ch] = d + 1
+                queue.append(ch)
+    for aid in order_ids:
+        if aid not in depths:
+            # Break cycle by promoting unreachable node to root.
+            old_p = parent_by_id[aid]
+            if old_p is not None and aid in children_by_id.get(old_p, ()):
+                children_by_id[old_p].remove(aid)
+            parent_by_id[aid] = None
+            roots.append(aid)
+            depths[aid] = 0
+            sub_q = [aid]
+            si = 0
+            while si < len(sub_q):
+                c_cur = sub_q[si]
+                si += 1
+                cd = depths[c_cur]
+                for ch in children_by_id[c_cur]:
+                    if ch not in depths:
+                        depths[ch] = cd + 1
+                        sub_q.append(ch)
+
+    # 2. Pre-attribute every canonical session ID to ONE billable owner node.
+    claimed_session_owner: dict[str, str] = {}
+    claimed_tok_owner: dict[tuple[Any, ...], str] = {}
+    billable_owner: dict[str, str | None] = {}
+    is_billable: dict[str, bool] = {}
+
+    def _priority_key(aid: str) -> tuple[int, float, str]:
+        ag = by_id[aid]
+        st = parse_iso_ts(ag.get("startedAt"))
+        return (depths.get(aid, 0), st if st is not None else float("inf"), aid)
+
+    non_deduped_with_usage = [
+        aid
+        for aid in sorted(order_ids, key=_priority_key)
+        if not by_id[aid].get("usageDeduped")
+        and (by_id[aid].get("tokens") is not None or by_id[aid].get("costUsd") is not None)
+    ]
+    for aid in non_deduped_with_usage:
+        ag = by_id[aid]
+        skeys = _agent_verified_session_keys(ag)
+        tok = ag.get("tokens") if isinstance(ag.get("tokens"), dict) else None
+        cost = ag.get("costUsd")
+        tok_key = (
+            (tuple(sorted((str(k), int(v or 0)) for k, v in tok.items())), cost)
+            if tok is not None
+            else None
+        )
+        owner: str | None = None
+        for sk in skeys:
+            if sk in claimed_session_owner:
+                owner = claimed_session_owner[sk]
+                break
+        if owner is None and not skeys and aid.startswith("node:") and tok_key is not None:
+            owner = claimed_tok_owner.get(tok_key)
+
+        if owner is None:
+            is_billable[aid] = True
+            billable_owner[aid] = aid
+            for sk in skeys:
+                claimed_session_owner.setdefault(sk, aid)
+            if tok_key is not None:
+                claimed_tok_owner.setdefault(tok_key, aid)
+        else:
+            is_billable[aid] = False
+            billable_owner[aid] = owner
+
+    for aid in order_ids:
+        if aid in is_billable:
+            continue
+        ag = by_id[aid]
+        is_billable[aid] = False
+        if ag.get("usageDeduped"):
+            explicit_owner = ag.get("usageIncludedIn")
+            if isinstance(explicit_owner, str) and explicit_owner in by_id:
+                billable_owner[aid] = explicit_owner
+                continue
+            skeys = _agent_verified_session_keys(ag)
+            found_owner = next((claimed_session_owner[sk] for sk in skeys if sk in claimed_session_owner), None)
+            if found_owner is None and ag.get("parent") and str(ag["parent"]) in by_id:
+                # Try climbing to nearest billable ancestor when deduped without explicit owner link.
+                cur_p: str | None = str(ag["parent"])
+                seen_p: set[str] = set()
+                while cur_p and cur_p not in seen_p:
+                    seen_p.add(cur_p)
+                    if is_billable.get(cur_p):
+                        found_owner = cur_p
+                        break
+                    cur_p = parent_by_id.get(cur_p)
+            billable_owner[aid] = found_owner
+        else:
+            billable_owner[aid] = None
+
+    # 3. Extract exact per-node additive scalars + intervals.
+    # Use integer 1e-4 USD and integer centiseconds (1e-2 s) for exact disjoint addition.
+    harness = str(flow.get("harness") or "")
+    node_self: dict[str, dict[str, Any]] = {}
+    for aid in order_ids:
+        ag = by_id[aid]
+        active_iv, span_iv, sq, si = _agent_rollup_interval(ag, now)
+        if not isinstance(ag.get("spanQuality"), str):
+            ag["spanQuality"] = sq
+        if not isinstance(ag.get("spanInferred"), bool):
+            ag["spanInferred"] = si
+
+        state = normalize_state(ag.get("state"))
+        dur_cs = round(max(0.0, active_iv[1] - active_iv[0]) * 100) if active_iv is not None else 0
+        timed = active_iv is not None
+
+        billable = is_billable.get(aid, False)
+        tok = ag.get("tokens") if (billable and isinstance(ag.get("tokens"), dict)) else None
+        in_tok = int(tok.get("in", 0) or 0) if tok else 0
+        cache_tok = int(tok.get("cache", 0) or 0) if tok else 0
+        out_tok = int(tok.get("out", 0) or 0) if tok else 0
+        if tok:
+            cr_raw = ag.get("cacheRead")
+            cr_tok = (
+                min(cache_tok, max(0, int(cr_raw)))
+                if isinstance(cr_raw, (int, float)) and not isinstance(cr_raw, bool)
+                else cache_tok
+            )
+        else:
+            cr_tok = 0
+
+        cost_raw = ag.get("costUsd") if billable else None
+        has_cost = isinstance(cost_raw, (int, float)) and not isinstance(cost_raw, bool) and math.isfinite(float(cost_raw))
+        cost_10k = round(float(cost_raw) * 10000) if has_cost else 0
+        cc = ag.get("costClass")
+        if cc not in ("measured", "priced", "none"):
+            if not has_cost:
+                cc = "none"
+            elif ag.get("costEstimated") is False or (harness == "grok" and ag.get("costEstimated") is not True):
+                cc = "measured"
+            else:
+                cc = "priced"
+        measured_rated = 1 if (has_cost and cc == "measured") else 0
+        deduped_flag = 1 if (bool(ag.get("usageDeduped")) or (not billable and (ag.get("tokens") is not None or ag.get("costUsd") is not None))) else 0
+        t_calls = _rollup_tool_calls(ag) if billable else 0
+        errs = ag.get("errors")
+        unacked_err = 1 if (state == "error" or (isinstance(errs, list) and len(errs) > 0)) else 0
+
+        node_self[aid] = {
+            "in": in_tok,
+            "cache": cache_tok,
+            "cacheRead": cr_tok,
+            "out": out_tok,
+            "cost10k": cost_10k,
+            "measuredRated": measured_rated,
+            "toolCalls": t_calls,
+            "agentCount": 1,
+            "ratedCount": 1 if has_cost else 0,
+            "tokenRatedCount": 1 if tok is not None else 0,
+            "timedCount": 1 if timed else 0,
+            "dedupedCount": deduped_flag,
+            "runningCount": 1 if state == "running" else 0,
+            "waitingCount": 1 if state == "waiting" else 0,
+            "queuedCount": 1 if state == "queued" else 0,
+            "staleCount": 1 if state == "stale" else 0,
+            "doneCount": 1 if state == "done" else 0,
+            "errorCount": 1 if state == "error" else 0,
+            "unackedErrorCount": unacked_err,
+            "durCs": dur_cs,
+            "intervals": [active_iv] if active_iv is not None else [],
+            "spanIntervals": [span_iv] if span_iv is not None else [],
+            "memberIds": {aid},
+            "owners": ({billable_owner[aid]} if billable_owner.get(aid) is not None else set()),
+        }
+
+    def _empty_acc() -> dict[str, Any]:
+        return {
+            "in": 0,
+            "cache": 0,
+            "cacheRead": 0,
+            "out": 0,
+            "cost10k": 0,
+            "measuredRated": 0,
+            "toolCalls": 0,
+            "agentCount": 0,
+            "ratedCount": 0,
+            "tokenRatedCount": 0,
+            "timedCount": 0,
+            "dedupedCount": 0,
+            "runningCount": 0,
+            "waitingCount": 0,
+            "queuedCount": 0,
+            "staleCount": 0,
+            "doneCount": 0,
+            "errorCount": 0,
+            "unackedErrorCount": 0,
+            "durCs": 0,
+            "intervals": [],
+            "spanIntervals": [],
+            "memberIds": set(),
+            "owners": set(),
+        }
+
+    def _merge_acc(dst: dict[str, Any], src: dict[str, Any]) -> None:
+        for k in (
+            "in",
+            "cache",
+            "cacheRead",
+            "out",
+            "cost10k",
+            "measuredRated",
+            "toolCalls",
+            "agentCount",
+            "ratedCount",
+            "tokenRatedCount",
+            "timedCount",
+            "dedupedCount",
+            "runningCount",
+            "waitingCount",
+            "queuedCount",
+            "staleCount",
+            "doneCount",
+            "errorCount",
+            "unackedErrorCount",
+            "durCs",
+        ):
+            dst[k] += src[k]
+        if src["intervals"]:
+            dst["intervals"].extend(src["intervals"])
+        if src["spanIntervals"]:
+            dst["spanIntervals"].extend(src["spanIntervals"])
+        dst["memberIds"].update(src["memberIds"])
+        dst["owners"].update(src["owners"])
+
+    def _finalize_bucket(acc: dict[str, Any]) -> dict[str, Any]:
+        active_wall = union_duration(acc["intervals"])
+        agent_time = acc["durCs"] / 100.0
+        span_ivs = acc["spanIntervals"] or acc["intervals"]
+        if span_ivs:
+            span_lo = min(a for a, _ in span_ivs)
+            span_hi = max(b for _, b in span_ivs)
+            span_s = max(active_wall, span_hi - span_lo)
+        else:
+            span_s = 0.0
+        parallelism = round(max(1.0, agent_time / active_wall), 2) if active_wall > 0.0 else 1.0
+
+        outside_owners = sorted(o for o in acc["owners"] if o not in acc["memberIds"])
+        billed_elsewhere_cnt = 0
+        if outside_owners:
+            outside_set = set(outside_owners)
+            billed_elsewhere_cnt = sum(
+                1
+                for mid in acc["memberIds"]
+                if billable_owner.get(mid) in outside_set
+            )
+
+        rated = acc["ratedCount"]
+        if rated == 0:
+            cost_cls = "none"
+        elif acc["measuredRated"] == rated:
+            cost_cls = "measured"
+        else:
+            cost_cls = "priced"
+
+        billable_expected = max(0, acc["agentCount"] - acc["dedupedCount"])
+        is_partial_cost = bool(rated < billable_expected or billed_elsewhere_cnt > 0)
+        is_partial_time = bool(acc["timedCount"] < acc["agentCount"])
+
+        return {
+            "tokens": {
+                "in": acc["in"],
+                "cache": acc["cache"],
+                "cacheRead": acc["cacheRead"],
+                "out": acc["out"],
+            },
+            "costUsd": round(acc["cost10k"] / 10000.0, 4),
+            "costClass": cost_cls,
+            "toolCalls": acc["toolCalls"],
+            "agentCount": acc["agentCount"],
+            "ratedCount": rated,
+            "tokenRatedCount": acc["tokenRatedCount"],
+            "timedCount": acc["timedCount"],
+            "dedupedCount": acc["dedupedCount"],
+            "runningCount": acc["runningCount"],
+            "waitingCount": acc["waitingCount"],
+            "queuedCount": acc["queuedCount"],
+            "staleCount": acc["staleCount"],
+            "doneCount": acc["doneCount"],
+            "errorCount": acc["errorCount"],
+            "unackedErrorCount": acc["unackedErrorCount"],
+            "agentTimeS": round(agent_time, 2),
+            "activeWallS": round(active_wall, 2),
+            "spanS": round(span_s, 2),
+            "parallelism": parallelism,
+            "billedElsewhereCount": billed_elsewhere_cnt,
+            "billedElsewhereOwners": outside_owners,
+            "isPartialCost": is_partial_cost,
+            "isPartialTime": is_partial_time,
+        }
+
+    # 4. Iterative post-order traversal across all roots.
+    post_order: list[str] = []
+    stack: list[tuple[str, bool]] = [(r, False) for r in reversed(roots)]
+    visited_post: set[str] = set()
+    while stack:
+        nid, expanded = stack.pop()
+        if expanded:
+            post_order.append(nid)
+            continue
+        if nid in visited_post:
+            continue
+        visited_post.add(nid)
+        stack.append((nid, True))
+        for ch in reversed(children_by_id.get(nid, ())):
+            if ch not in visited_post:
+                stack.append((ch, False))
+
+    subtree_acc_by_id: dict[str, dict[str, Any]] = {}
+    for nid in post_order:
+        s_acc = node_self[nid]
+        dc_acc = _empty_acc()
+        deep_acc = _empty_acc()
+        sub_acc = _empty_acc()
+        _merge_acc(sub_acc, s_acc)
+
+        for ch in children_by_id.get(nid, ()):
+            ch_self = node_self[ch]
+            ch_sub = subtree_acc_by_id[ch]
+            _merge_acc(dc_acc, ch_self)
+            _merge_acc(sub_acc, ch_sub)
+            for grand in children_by_id.get(ch, ()):
+                _merge_acc(deep_acc, subtree_acc_by_id[grand])
+
+        subtree_acc_by_id[nid] = sub_acc
+        by_id[nid]["rollup"] = {
+            "self": _finalize_bucket(s_acc),
+            "directChildren": _finalize_bucket(dc_acc),
+            "deeper": _finalize_bucket(deep_acc),
+            "subtree": _finalize_bucket(sub_acc),
+        }
+
+    flow_acc = _empty_acc()
+    for r in roots:
+        _merge_acc(flow_acc, subtree_acc_by_id[r])
+    flow_bucket = _finalize_bucket(flow_acc)
+    flow_bucket["maxDepth"] = max(depths.values(), default=0)
+    flow["rollup"] = flow_bucket
+    return flow_bucket
+
+
 def compute_dur_s(
     started_at: str | int | float | None,
     ended_at: str | int | float | None,
@@ -613,6 +1433,19 @@ def make_agent(
     output_ids: list[str] | None = None,
     label: str | None = None,
     task: str | None = None,
+    effort: str | None = None,
+    effort_source: str | None = None,
+    cost_estimated: bool | None = None,
+    cost_class: str | None = None,
+    usage_included_in: str | None = None,
+    last_activity_at: str | None = None,
+    span_inferred: bool | None = None,
+    span_quality: str | None = None,
+    brief: str | None = None,
+    after: list[str] | None = None,
+    aliases: list[str] | None = None,
+    phase: str | None = None,
+    telemetry_quality: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Construct a normalized Agent object."""
     norm_state = normalize_state(state)
@@ -629,7 +1462,60 @@ def make_agent(
             "cache": int(tokens.get("cache", 0) or 0),
             "out": int(tokens.get("out", 0) or 0),
         }
-    return {
+    rounded_cost = round(float(cost_usd), 4) if cost_usd is not None else None
+
+    if effort is not None:
+        norm_effort = normalize_effort(effort)
+        if norm_effort is not None:
+            norm_effort_src = effort_source if effort_source in ("config", "model_suffix", "unavailable") else "config"
+        else:
+            norm_effort_src = "unavailable"
+    elif effort_source == "unavailable":
+        norm_effort = None
+        norm_effort_src = "unavailable"
+    else:
+        model_eff = extract_effort_from_model(model)
+        if model_eff is not None:
+            norm_effort = model_eff
+            norm_effort_src = "model_suffix"
+        else:
+            norm_effort = None
+            norm_effort_src = "unavailable"
+
+    if cost_class in ("measured", "priced", "none"):
+        norm_cost_class = cost_class
+    elif rounded_cost is None:
+        norm_cost_class = "none"
+    elif cost_estimated is False:
+        norm_cost_class = "measured"
+    else:
+        norm_cost_class = "priced"
+
+    if cost_estimated is not None:
+        norm_cost_est: bool | None = bool(cost_estimated)
+    elif norm_cost_class == "measured":
+        norm_cost_est = False
+    elif norm_cost_class == "priced":
+        norm_cost_est = True
+    else:
+        norm_cost_est = None
+
+    auto_sq, auto_si = classify_agent_span(
+        started_at,
+        ended_at,
+        computed_dur,
+        norm_state,
+        last_activity_at=last_activity_at,
+    )
+    norm_sq = (
+        span_quality
+        if span_quality in ("measured", "open_live", "start_only", "inferred", "none")
+        else auto_sq
+    )
+    norm_si = bool(span_inferred) if span_inferred is not None else auto_si
+    norm_after = [str(x).strip() for x in (after or ()) if str(x).strip()]
+
+    agent: dict[str, Any] = {
         "id": agent_id,
         "parent": parent,
         "name": name,
@@ -644,7 +1530,17 @@ def make_agent(
         "endedAt": ended_at,
         "durS": computed_dur,
         "tokens": tok,
-        "costUsd": round(float(cost_usd), 4) if cost_usd is not None else None,
+        "costUsd": rounded_cost,
+        "costClass": norm_cost_class,
+        "effort": norm_effort,
+        "effortSource": norm_effort_src,
+        "usageIncludedIn": usage_included_in,
+        "lastActivityAt": last_activity_at,
+        "spanInferred": norm_si,
+        "spanQuality": norm_sq,
+        "brief": bound_brief(brief, 300),
+        "after": norm_after,
+        "phase": phase,
         "errors": errors or [],
         "trace": trace or [],
         "last": last,
@@ -654,6 +1550,18 @@ def make_agent(
         "links": links or [],
         "outputIds": output_ids or [],
     }
+    if norm_cost_est is not None:
+        agent["costEstimated"] = norm_cost_est
+    if aliases:
+        clean_aliases = [str(x) for x in aliases if x]
+        if clean_aliases:
+            agent["aliases"] = clean_aliases
+    agent["telemetryQuality"] = (
+        dict(telemetry_quality)
+        if isinstance(telemetry_quality, dict)
+        else build_agent_telemetry_quality(agent)
+    )
+    return agent
 
 
 def make_flow(
@@ -703,6 +1611,7 @@ class RateTable:
         *,
         override_paths: list[str | Path] | None = None,
         fallback_path: str | Path | None = None,
+        stat_ttl_s: float | None = None,
     ) -> None:
         self._explicit_path = path is not None
         self.path = Path(path) if path else default_t3_userdata_dir() / "usage-model-rates.json"
@@ -715,8 +1624,18 @@ class RateTable:
         self._explicit_override_paths = (
             [Path(p) for p in override_paths] if override_paths is not None else None
         )
+        has_explicit = (path is not None) or (override_paths is not None) or (fallback_path is not None)
+        self._stat_ttl_s: float = (
+            max(0.0, float(stat_ttl_s))
+            if stat_ttl_s is not None
+            else (0.0 if has_explicit else 1.0)
+        )
         self._mtime: float = -1.0
         self._sig: tuple[Any, ...] | None = None
+        self._cached_sig: tuple[Any, ...] | None = None
+        self._sig_checked_mono: float = -1e9
+        self._has_base_rates: bool = False
+        self._has_override_rates: bool = False
         self._lock = threading.RLock()
         self._rates: dict[str, tuple[float, float, float | None, float | None, float | None]] = {}
         self._override_rates: dict[str, tuple[float, float, float | None, float | None, float | None]] = {}
@@ -740,16 +1659,28 @@ class RateTable:
             return self.fallback_path
         return self.path
 
-    def cache_signature(self) -> tuple[Any, ...]:
+    def cache_signature(self, *, force: bool = False) -> tuple[Any, ...]:
         """Return a stat signature tuple across active base catalog and override layers."""
-        return (
-            _file_sig(self._active_base_path()),
-            tuple(_file_sig(p) for p in self._resolve_override_paths()),
-        )
-
-    def _ensure_loaded(self) -> None:
         with self._lock:
-            sig = self.cache_signature()
+            now_mono = time.monotonic()
+            if (
+                not force
+                and self._stat_ttl_s > 0.0
+                and self._cached_sig is not None
+                and (now_mono - self._sig_checked_mono) < self._stat_ttl_s
+            ):
+                return self._cached_sig
+            sig = (
+                _file_sig(self._active_base_path()),
+                tuple(_file_sig(p) for p in self._resolve_override_paths()),
+            )
+            self._cached_sig = sig
+            self._sig_checked_mono = now_mono
+            return sig
+
+    def _ensure_loaded(self, *, force: bool = False) -> None:
+        with self._lock:
+            sig = self.cache_signature(force=force or (self._stat_ttl_s == 0.0))
             if sig == self._sig:
                 return
 
@@ -819,9 +1750,26 @@ class RateTable:
 
             self._rates = base_rates
             self._override_rates = override_rates
+            self._has_base_rates = bool(base_rates)
+            self._has_override_rates = bool(override_rates)
             self._lookup_cache.clear()
             self._sig = sig
             self._mtime = max_mtime if max_mtime >= 0.0 else -1.0
+
+    def rate_meta(self) -> dict[str, Any]:
+        """Return provenance metadata (source label + latest rate file UTC date/timestamp)."""
+        with self._lock:
+            self._ensure_loaded()
+            if self._has_base_rates and self._has_override_rates:
+                src = "LiteLLM + local override"
+            elif self._has_base_rates:
+                src = "LiteLLM"
+            elif self._has_override_rates:
+                src = "local override"
+            else:
+                src = "unavailable"
+            updated_at = to_iso_utc(self._mtime) if self._mtime > 0.0 else None
+            return {"source": src, "updatedAt": updated_at}
 
     def _tuple_to_dict(
         self, tup: tuple[float, float, float | None, float | None, float | None]
@@ -1542,12 +2490,18 @@ def _parse_usage_file_streaming(
 class UsageIndex:
     """Mtime-cached read-only index of CLI session usage from usage-scan-cache-v*.json."""
 
-    def __init__(self, path: str | Path | None = None) -> None:
+    def __init__(self, path: str | Path | None = None, *, stat_ttl_s: float | None = None) -> None:
         self._explicit_path = path is not None
         self._path = Path(path) if path else default_usage_cache_path()
+        self._stat_ttl_s: float = (
+            max(0.0, float(stat_ttl_s))
+            if stat_ttl_s is not None
+            else (0.0 if self._explicit_path else 1.0)
+        )
         self._lock = threading.RLock()
         self._mtime: float = -1.0
         self._file_sig: tuple[int, int] | None = None
+        self._sig_checked_mono: float = -1e9
         self._by_session: dict[
             str, tuple[int, int, int, int, int, int, str | None, float | None, int | None]
         ] = {}
@@ -1563,8 +2517,17 @@ class UsageIndex:
         self._path = Path(value)
         self._explicit_path = True
 
-    def _ensure_loaded(self) -> None:
+    def _ensure_loaded(self, *, force: bool = False) -> None:
         with self._lock:
+            now_mono = time.monotonic()
+            if (
+                not force
+                and self._stat_ttl_s > 0.0
+                and self._file_sig is not None
+                and (now_mono - self._sig_checked_mono) < self._stat_ttl_s
+            ):
+                return
+            self._sig_checked_mono = now_mono
             cur_path = self.path
             try:
                 st = cur_path.stat()

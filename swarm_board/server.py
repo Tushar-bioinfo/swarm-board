@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import argparse
+from collections import OrderedDict
 from collections.abc import Iterable
 from datetime import datetime, timezone
 import errno
 import fcntl
+import gzip
+import hashlib
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import ipaddress
@@ -21,6 +24,7 @@ import re
 import shutil
 import signal
 import socket
+import stat
 import struct
 import subprocess
 import sys
@@ -38,8 +42,15 @@ TAILSCALE_CGNAT_NET = ipaddress.IPv4Network("100.64.0.0/10")
 DEFAULT_PORT = 18420
 PORT_SCAN_END = 18449
 DEFAULT_IDLE_SECONDS = 7200.0
-DEFAULT_SSE_POLL_S = 2.5
+DEFAULT_SSE_POLL_S = 2.0
 DEFAULT_SSE_HEARTBEAT_S = 20.0
+DEFAULT_THEME = "night"
+VALID_THEMES = frozenset({"night", "day", "nocturne"})
+_KEEP_ALIVE_TIMEOUT_S = 15.0
+_GZIP_MIN_BYTES = 1024
+_GZIP_LEVEL = 6
+_RESPONSE_CACHE_MAX = 128
+_INDEX_CACHE_MAX = 8
 _SSE_MAX_CONSECUTIVE_DROPS = 32
 _STREAM_CHUNK_BYTES = 65_536
 _ENSURE_TIMEOUT_S = 5.0
@@ -55,6 +66,15 @@ _DEFAULT_CONFIG_PATH = Path.home() / ".config" / "swarm-board" / "config.json"
 _HOST_HEADER_RE = re.compile(r"^(?:127\.0\.0\.1|localhost|\[::1\])(?::(\d{1,5}))?$")
 _BYTE_RANGE_RE = re.compile(r"^bytes=(\d*)-(\d*)$")
 _IP_INET_RE = re.compile(r"\binet\s+(\d+\.\d+\.\d+\.\d+)/")
+_HTML_TAG_RE = re.compile(rb"<html\b[^>]*>", re.IGNORECASE)
+_DATA_DEFAULT_THEME_RE = re.compile(
+    rb"""(\bdata-default-theme\s*=\s*)(?:"[^"]*"|'[^']*'|[^\s>]+)""",
+    re.IGNORECASE,
+)
+_DATA_THEME_RE = re.compile(
+    rb"""(\bdata-theme\s*=\s*)(?:"(?:night|day|nocturne)"|'(?:night|day|nocturne)'|(?:night|day|nocturne))""",
+    re.IGNORECASE,
+)
 
 _LOGGER = logging.getLogger("swarm_board.server")
 
@@ -348,6 +368,299 @@ def resolve_idle_seconds(
                 return parsed
 
     return DEFAULT_IDLE_SECONDS
+
+
+def resolve_default_theme(
+    theme: str | None = None,
+    *,
+    use_env_and_config: bool = True,
+    config: dict[str, Any] | None = None,
+) -> str:
+    """Resolve default UI theme (explicit > SWARM_BOARD_THEME > config['theme'] > 'night')."""
+    if theme is not None:
+        if not isinstance(theme, str):
+            raise ValueError(f"Unsupported theme {theme!r}; expected 'night', 'day', or 'nocturne'.")
+        norm = theme.strip().lower()
+        if norm not in VALID_THEMES:
+            raise ValueError(f"Unsupported theme {theme!r}; expected 'night', 'day', or 'nocturne'.")
+        return norm
+
+    if use_env_and_config:
+        env_raw = os.environ.get("SWARM_BOARD_THEME", "").strip()
+        if env_raw:
+            norm = env_raw.lower()
+            if norm not in VALID_THEMES:
+                raise ValueError(
+                    f"Unsupported SWARM_BOARD_THEME {env_raw!r}; expected 'night', 'day', or 'nocturne'."
+                )
+            return norm
+
+        cfg = config if config is not None else load_user_config()
+        if "theme" in cfg and cfg["theme"] is not None:
+            cfg_raw = cfg["theme"]
+            if not isinstance(cfg_raw, str):
+                raise ValueError(
+                    f"Unsupported config theme {cfg_raw!r}; expected 'night', 'day', or 'nocturne'."
+                )
+            norm = cfg_raw.strip().lower()
+            if norm:
+                if norm not in VALID_THEMES:
+                    raise ValueError(
+                        f"Unsupported config theme {cfg_raw!r}; expected 'night', 'day', or 'nocturne'."
+                    )
+                return norm
+
+    return DEFAULT_THEME
+
+
+def _format_board_url(
+    host: str,
+    port: int,
+    *,
+    resolved_theme: str = DEFAULT_THEME,
+    explicit_theme: str | None = None,
+) -> str:
+    """Format board HTTP URL, appending ?theme=... for non-default themes or explicit overrides."""
+    base = f"http://{host}:{port}"
+    if resolved_theme in ("day", "nocturne"):
+        return f"{base}/?theme={resolved_theme}"
+    if explicit_theme is not None:
+        return f"{base}/?theme={resolved_theme}"
+    return base
+
+
+def _inject_default_theme(html_bytes: bytes, theme: str) -> bytes:
+    """Inject data-default-theme and synchronize existing data-theme on the <html> element."""
+    match = _HTML_TAG_RE.search(html_bytes)
+    if match is None:
+        return html_bytes
+    tag = match.group(0)
+    theme_b = theme.encode("ascii")
+    if _DATA_DEFAULT_THEME_RE.search(tag):
+        updated_tag = _DATA_DEFAULT_THEME_RE.sub(
+            lambda m: m.group(1) + b'"' + theme_b + b'"',
+            tag,
+            count=1,
+        )
+    elif tag.endswith(b">"):
+        updated_tag = tag[:-1] + b' data-default-theme="' + theme_b + b'">'
+    else:
+        updated_tag = tag
+    if _DATA_THEME_RE.search(updated_tag):
+        updated_tag = _DATA_THEME_RE.sub(
+            lambda m: m.group(1) + b'"' + theme_b + b'"',
+            updated_tag,
+            count=1,
+        )
+    return html_bytes[: match.start()] + updated_tag + html_bytes[match.end() :]
+
+
+def _accepts_gzip(header_val: str | None) -> bool:
+    """Return True when Accept-Encoding permits gzip with a positive quality weight."""
+    if not header_val:
+        return False
+    gzip_q: float | None = None
+    star_q: float | None = None
+    for item in header_val.split(","):
+        part = item.strip()
+        if not part:
+            continue
+        segs = [s.strip() for s in part.split(";")]
+        coding = segs[0].lower()
+        q = 1.0
+        for param in segs[1:]:
+            if "=" in param:
+                k, v = param.split("=", 1)
+                if k.strip().lower() == "q":
+                    try:
+                        q = float(v.strip())
+                    except ValueError:
+                        q = 0.0
+                    break
+        if coding == "gzip":
+            gzip_q = q
+        elif coding == "*":
+            star_q = q
+    if gzip_q is not None:
+        return gzip_q > 0.0
+    if star_q is not None:
+        return star_q > 0.0
+    return False
+
+
+def _strip_weak_etag(tag: str) -> str:
+    s = tag.strip()
+    if s.startswith(("W/", "w/")):
+        s = s[2:].strip()
+    return s
+
+
+def _etag_matches(if_none_match: str | None, current_etag: str) -> bool:
+    """Compare If-None-Match header against current_etag using RFC 9110 weak comparison."""
+    if not if_none_match:
+        return False
+    raw = if_none_match.strip()
+    if not raw:
+        return False
+    if raw == "*":
+        return True
+    target = _strip_weak_etag(current_etag)
+    for candidate in raw.split(","):
+        cand = candidate.strip()
+        if not cand:
+            continue
+        if cand == "*" or _strip_weak_etag(cand) == target:
+            return True
+    return False
+
+
+class _CachedResponse:
+    """Pre-serialized raw and optional gzip-compressed HTTP payload with ETag."""
+
+    __slots__ = ("raw", "gzipped", "etag", "content_type")
+
+    def __init__(
+        self,
+        raw: bytes,
+        gzipped: bytes | None,
+        etag: str,
+        content_type: str,
+    ) -> None:
+        self.raw = raw
+        self.gzipped = gzipped
+        self.etag = etag
+        self.content_type = content_type
+
+
+def _build_cached_response(
+    raw: bytes,
+    *,
+    content_type: str,
+    version_prefix: str | None = None,
+) -> _CachedResponse:
+    digest = hashlib.blake2b(raw, digest_size=8).hexdigest()
+    etag = f'W/"{version_prefix}-{digest}"' if version_prefix else f'W/"{digest}"'
+    gzipped: bytes | None = None
+    if len(raw) >= _GZIP_MIN_BYTES:
+        gz = gzip.compress(raw, compresslevel=_GZIP_LEVEL)
+        if len(gz) < len(raw):
+            gzipped = gz
+    return _CachedResponse(raw, gzipped, etag, content_type)
+
+
+class _ResponseCache:
+    """Bounded thread-safe LRU cache keyed by (snapshot_version, route_cache_key)."""
+
+    def __init__(self, maxsize: int = _RESPONSE_CACHE_MAX) -> None:
+        self._maxsize = max(1, int(maxsize))
+        self._lock = threading.Lock()
+        self._entries: OrderedDict[Any, _CachedResponse] = OrderedDict()
+
+    def get(self, key: Any) -> _CachedResponse | None:
+        with self._lock:
+            entry = self._entries.get(key)
+            if entry is not None:
+                self._entries.move_to_end(key)
+            return entry
+
+    def put(self, key: Any, entry: _CachedResponse) -> None:
+        with self._lock:
+            self._entries[key] = entry
+            self._entries.move_to_end(key)
+            while len(self._entries) > self._maxsize:
+                self._entries.popitem(last=False)
+
+
+class _IndexCache:
+    """Thread-safe LRU cache for index.html keyed by (path, st_mtime_ns, st_size, theme)."""
+
+    def __init__(self, maxsize: int = _INDEX_CACHE_MAX) -> None:
+        self._maxsize = max(2, int(maxsize))
+        self._lock = threading.Lock()
+        self._raw_cache: OrderedDict[tuple[str, int, int], bytes] = OrderedDict()
+        self._themed_cache: OrderedDict[tuple[str, int, int, str], _CachedResponse] = OrderedDict()
+
+    def get_or_load(
+        self,
+        index_path: Path,
+        theme: str,
+    ) -> tuple[int, _CachedResponse | None, str | None]:
+        try:
+            st = index_path.stat()
+        except FileNotFoundError:
+            return (
+                503,
+                None,
+                "Swarm Board UI is not built yet (missing swarm_board/ui/index.html).\n",
+            )
+        except OSError as exc:
+            return 503, None, f"Unable to read UI index: {exc}\n"
+
+        if not stat.S_ISREG(st.st_mode):
+            return (
+                503,
+                None,
+                "Swarm Board UI is not built yet (missing swarm_board/ui/index.html).\n",
+            )
+
+        path_key = str(index_path)
+        raw_key = (path_key, st.st_mtime_ns, st.st_size)
+        themed_key = (path_key, st.st_mtime_ns, st.st_size, theme)
+
+        with self._lock:
+            cached = self._themed_cache.get(themed_key)
+            if cached is not None:
+                self._themed_cache.move_to_end(themed_key)
+                return 200, cached, None
+            raw_bytes = self._raw_cache.get(raw_key)
+            if raw_bytes is not None:
+                self._raw_cache.move_to_end(raw_key)
+
+        if raw_bytes is None:
+            try:
+                raw_bytes = index_path.read_bytes()
+            except OSError as exc:
+                return 503, None, f"Unable to read UI index: {exc}\n"
+
+        themed_bytes = _inject_default_theme(raw_bytes, theme)
+        entry = _build_cached_response(
+            themed_bytes,
+            content_type="text/html; charset=utf-8",
+            version_prefix=f"ui-{st.st_mtime_ns:x}",
+        )
+        with self._lock:
+            self._raw_cache[raw_key] = raw_bytes
+            self._raw_cache.move_to_end(raw_key)
+            while len(self._raw_cache) > 4:
+                self._raw_cache.popitem(last=False)
+            self._themed_cache[themed_key] = entry
+            self._themed_cache.move_to_end(themed_key)
+            while len(self._themed_cache) > self._maxsize:
+                self._themed_cache.popitem(last=False)
+        return 200, entry, None
+
+
+def _refresh_snapshot_meta(registry: Any, *, force: bool = False) -> tuple[int | None, Any | None]:
+    """Ensure registry snapshot freshness once per request and return (version, snapshot)."""
+    ensure_fn = getattr(registry, "_ensure_fresh", None)
+    if callable(ensure_fn):
+        snap = ensure_fn(force=force)
+        if snap is not None and hasattr(snap, "version"):
+            return int(snap.version), snap
+        return None, snap
+    return None, None
+
+
+def _registry_rate_sig(registry: Any) -> Any:
+    """Safely read rate_table cache signature for HTTP response cache keys."""
+    rt = getattr(registry, "rate_table", None)
+    sig_fn = getattr(rt, "cache_signature", None)
+    if callable(sig_fn):
+        try:
+            return sig_fn()
+        except Exception:  # noqa: BLE001
+            return None
+    return None
 
 
 def is_valid_host_header(
@@ -723,6 +1036,8 @@ class SSEHub:
         self._poller_thread: threading.Thread | None = None
         self._poller_stop: threading.Event | None = None
         self._last_digest: str | None = None
+        self._last_version: int | None = None
+        self._last_active_count: int | None = None
         self._closed = False
 
     def client_count(self) -> int:
@@ -735,7 +1050,13 @@ class SSEHub:
         with self._lock:
             return self._poller_thread is not None and self._poller_thread.is_alive()
 
-    def register(self, initial_digest: str) -> queue.Queue[bytes | None] | None:
+    def register(
+        self,
+        initial_digest: str,
+        *,
+        initial_version: int | None = None,
+        initial_active_count: int | None = None,
+    ) -> queue.Queue[bytes | None] | None:
         """Register a new SSE client queue and start the shared poller if transitioning 0 -> 1."""
         client_q: queue.Queue[bytes | None] = queue.Queue(maxsize=64)
         with self._lock:
@@ -746,6 +1067,8 @@ class SSEHub:
             self._client_drops[client_q] = 0
             if was_empty or self._last_digest is None:
                 self._last_digest = initial_digest
+                self._last_version = initial_version
+                self._last_active_count = initial_active_count
             if self._poller_thread is None or not self._poller_thread.is_alive():
                 stop_ev = threading.Event()
                 self._poller_stop = stop_ev
@@ -773,6 +1096,8 @@ class SSEHub:
                     self._poller_stop = None
                 self._poller_thread = None
                 self._last_digest = None
+                self._last_version = None
+                self._last_active_count = None
         if became_empty and self._on_empty_callback is not None:
             self._on_empty_callback()
 
@@ -819,19 +1144,92 @@ class SSEHub:
                 if self._closed or not self._clients or self._poller_stop is not stop_ev:
                     return
                 last_digest = self._last_digest
+                last_version = self._last_version
+                last_active_count = self._last_active_count
             try:
                 new_digest = str(self.registry.snapshot_digest())
+                ver_fn = getattr(self.registry, "snapshot_version", None)
+                new_version = int(ver_fn()) if callable(ver_fn) else None
             except Exception as exc:  # noqa: BLE001 - keep SSE hub resilient
                 _LOGGER.debug("SSE snapshot_digest error: %s", exc)
                 continue
 
-            if new_digest != last_digest:
-                with self._lock:
-                    if self._closed or not self._clients or self._poller_stop is not stop_ev:
-                        return
-                    self._last_digest = new_digest
-                frame = _format_sse_event("update", {"digest": new_digest, "ts": time.time()})
-                self._enqueue_to_clients(frame)
+            patch: dict[str, Any] | None = None
+            if (
+                new_version is not None
+                and last_version is not None
+                and new_version != last_version
+            ):
+                patch_fn = getattr(self.registry, "get_patch_since", None)
+                if callable(patch_fn):
+                    try:
+                        cand_patch = patch_fn(last_version, force=False)
+                        if isinstance(cand_patch, dict):
+                            patch = cand_patch
+                    except Exception as exc:  # noqa: BLE001
+                        _LOGGER.debug("SSE get_patch_since error: %s", exc)
+
+            try:
+                if isinstance(patch, dict) and "activeCount" in patch:
+                    cur_active: int | None = int(patch["activeCount"])
+                else:
+                    cur_active = _count_active_from_registry(self.registry)
+            except Exception:  # noqa: BLE001
+                cur_active = last_active_count
+
+            active_delta = (
+                cur_active - last_active_count
+                if (cur_active is not None and last_active_count is not None)
+                else None
+            )
+            has_patch_diff = isinstance(patch, dict) and bool(
+                patch.get("changedFlowIds")
+                or patch.get("removedFlowIds")
+                or patch.get("flowSummaries")
+                or (active_delta is not None and active_delta != 0)
+            )
+            digest_changed = new_digest != last_digest
+
+            if not has_patch_diff and not digest_changed:
+                if new_version != last_version or cur_active != last_active_count:
+                    with self._lock:
+                        if self._closed or not self._clients or self._poller_stop is not stop_ev:
+                            return
+                        self._last_version = new_version
+                        self._last_active_count = cur_active
+                continue
+
+            with self._lock:
+                if self._closed or not self._clients or self._poller_stop is not stop_ev:
+                    return
+                self._last_digest = new_digest
+                self._last_version = new_version
+                self._last_active_count = cur_active
+
+            now_ts = time.time()
+            if has_patch_diff and patch is not None:
+                patch_payload = dict(patch)
+                patch_payload["digest"] = new_digest
+                patch_payload["ts"] = now_ts
+                if active_delta is not None:
+                    patch_payload["activeDelta"] = active_delta
+                self._enqueue_to_clients(_format_sse_event("patch", patch_payload))
+
+            if digest_changed:
+                update_payload: dict[str, Any] = {
+                    "digest": new_digest,
+                    "snapshot": new_digest,
+                    "ts": now_ts,
+                }
+                if new_version is not None:
+                    update_payload["version"] = new_version
+                if isinstance(patch, dict):
+                    for key in ("changedFlowIds", "removedFlowIds", "activeCount", "flowSummaries"):
+                        if key in patch:
+                            update_payload[key] = patch[key]
+                elif cur_active is not None:
+                    update_payload["activeCount"] = cur_active
+                self._enqueue_to_clients(_format_sse_event("update", update_payload))
 
     def close(self) -> None:
         """Stop the poller and wake all connected SSE streams for immediate server shutdown."""
@@ -862,20 +1260,124 @@ class SwarmBoardRequestHandler(BaseHTTPRequestHandler):
     """Read-only HTTP + SSE handler strictly bound to loopback."""
 
     protocol_version = "HTTP/1.1"
+    timeout = _KEEP_ALIVE_TIMEOUT_S
+    disable_nagle_algorithm = True
     server: SwarmBoardHTTPServer  # type: ignore[assignment]
 
     def log_message(self, format: str, *args: Any) -> None:
         _LOGGER.debug("%s - %s", self.address_string(), format % args)
 
+    def handle_one_request(self) -> None:
+        try:
+            super().handle_one_request()
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError):
+            self.close_connection = True
+
+    def _should_keep_alive(self, status: int) -> bool:
+        if status >= 400 or self.server.is_shutting_down():
+            return False
+        conn_hdr = self.headers.get("Connection")
+        tokens = {t.strip().lower() for t in conn_hdr.split(",")} if conn_hdr else set()
+        if "close" in tokens:
+            return False
+        if getattr(self, "request_version", "HTTP/1.1") == "HTTP/1.0" and "keep-alive" not in tokens:
+            return False
+        return True
+
+    def _write_connection_headers(self, *, keep_alive: bool) -> None:
+        if keep_alive:
+            self.close_connection = False
+            self.send_header("Connection", "keep-alive")
+            self.send_header("Keep-Alive", f"timeout={int(_KEEP_ALIVE_TIMEOUT_S)}")
+        else:
+            self.close_connection = True
+            self.send_header("Connection", "close")
+
+    def _send_cached_response(
+        self,
+        entry: _CachedResponse,
+        *,
+        cache_control: str = "no-cache",
+        head_only: bool = False,
+    ) -> None:
+        if _etag_matches(self.headers.get("If-None-Match"), entry.etag):
+            keep_alive = self._should_keep_alive(304)
+            self.send_response(304)
+            self.send_header("ETag", entry.etag)
+            self.send_header("Cache-Control", cache_control)
+            self.send_header("Vary", "Accept-Encoding")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self._write_connection_headers(keep_alive=keep_alive)
+            self.end_headers()
+            return
+
+        use_gzip = entry.gzipped is not None and _accepts_gzip(self.headers.get("Accept-Encoding"))
+        body = entry.gzipped if (use_gzip and entry.gzipped is not None) else entry.raw
+        keep_alive = self._should_keep_alive(200)
+        self.send_response(200)
+        self.send_header("Content-Type", entry.content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("ETag", entry.etag)
+        self.send_header("Cache-Control", cache_control)
+        self.send_header("Vary", "Accept-Encoding")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        if use_gzip:
+            self.send_header("Content-Encoding", "gzip")
+        self._write_connection_headers(keep_alive=keep_alive)
+        self.end_headers()
+        if not head_only:
+            self.wfile.write(body)
+
+    def _serve_cached_json(
+        self,
+        snap_ver: int | None,
+        route_key: Any,
+        payload_fn: Callable[[], Any],
+        *,
+        head_only: bool = False,
+        cache_control: str = "no-cache",
+    ) -> None:
+        full_key = (snap_ver, route_key) if snap_ver is not None else None
+        entry: _CachedResponse | None = (
+            self.server.response_cache.get(full_key) if full_key is not None else None
+        )
+        if entry is None:
+            payload = payload_fn()
+            raw = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+            entry = _build_cached_response(
+                raw,
+                content_type="application/json; charset=utf-8",
+                version_prefix=f"v{snap_ver}" if snap_ver is not None else None,
+            )
+            if full_key is not None:
+                self.server.response_cache.put(full_key, entry)
+        self._send_cached_response(entry, cache_control=cache_control, head_only=head_only)
+
     def _send_json(self, status: int, payload: Any, *, head_only: bool = False) -> None:
-        body = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
-        self.close_connection = True
+        raw = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        use_gzip = (
+            status < 400
+            and len(raw) >= _GZIP_MIN_BYTES
+            and _accepts_gzip(self.headers.get("Accept-Encoding"))
+        )
+        body = raw
+        if use_gzip:
+            gz = gzip.compress(raw, compresslevel=_GZIP_LEVEL)
+            if len(gz) < len(raw):
+                body = gz
+            else:
+                use_gzip = False
+        keep_alive = self._should_keep_alive(status)
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header("Connection", "close")
+        if status < 400:
+            self.send_header("Vary", "Accept-Encoding")
+        if use_gzip:
+            self.send_header("Content-Encoding", "gzip")
+        self._write_connection_headers(keep_alive=keep_alive)
         self.end_headers()
         if not head_only:
             self.wfile.write(body)
@@ -889,13 +1391,13 @@ class SwarmBoardRequestHandler(BaseHTTPRequestHandler):
         head_only: bool = False,
     ) -> None:
         body = text.encode("utf-8")
-        self.close_connection = True
+        keep_alive = self._should_keep_alive(status)
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header("Connection", "close")
+        self._write_connection_headers(keep_alive=keep_alive)
         self.end_headers()
         if not head_only:
             self.wfile.write(body)
@@ -950,6 +1452,25 @@ class SwarmBoardRequestHandler(BaseHTTPRequestHandler):
         if not self._check_host():
             return
 
+        # Reject/close GET/HEAD requests carrying a body so keep-alive streams cannot desync.
+        te_hdr = (self.headers.get("Transfer-Encoding") or "").strip()
+        cl_hdr = (self.headers.get("Content-Length") or "").strip()
+        has_body = bool(te_hdr)
+        if cl_hdr:
+            try:
+                if int(cl_hdr) != 0:
+                    has_body = True
+            except ValueError:
+                has_body = True
+        if has_body:
+            self.close_connection = True
+            self._send_json(
+                400,
+                {"ok": False, "error": "Request body is not allowed on GET or HEAD"},
+                head_only=head_only,
+            )
+            return
+
         parsed = urlsplit(self.path)
         raw_path = parsed.path or "/"
         params = parse_qs(parsed.query, keep_blank_values=True)
@@ -957,15 +1478,24 @@ class SwarmBoardRequestHandler(BaseHTTPRequestHandler):
 
         try:
             if raw_path in ("/", "/index.html"):
-                self._serve_index(head_only=head_only)
+                self._serve_index(params, head_only=head_only)
             elif raw_path == "/health":
                 self._serve_health(head_only=head_only)
             elif raw_path == "/api/flows":
                 self._serve_flows(params, head_only=head_only)
             elif raw_path == "/api/active":
                 self._serve_active(params, head_only=head_only)
+            elif raw_path == "/api/agents":
+                self._serve_agents(params, head_only=head_only)
             elif len(segments) == 3 and segments[0] == "api" and segments[1] == "flow":
                 self._serve_single_flow(segments[2], head_only=head_only)
+            elif (
+                len(segments) == 4
+                and segments[0] == "api"
+                and segments[1] == "flow"
+                and segments[3] == "timeline"
+            ):
+                self._serve_flow_timeline(segments[2], head_only=head_only)
             elif raw_path == "/api/stats":
                 self._serve_stats(params, head_only=head_only)
             elif len(segments) == 4 and segments[0] == "api" and segments[1] == "output":
@@ -998,30 +1528,19 @@ class SwarmBoardRequestHandler(BaseHTTPRequestHandler):
             except OSError:
                 self.close_connection = True
 
-    def _serve_index(self, *, head_only: bool) -> None:
+    def _serve_index(self, params: dict[str, list[str]], *, head_only: bool) -> None:
+        q_theme = (params.get("theme", [""])[0] or "").strip().lower()
+        effective_theme = q_theme if q_theme in VALID_THEMES else self.server.default_theme
         index_path = self.server.ui_dir / "index.html"
-        if not index_path.is_file():
+        status, entry, err = self.server.index_cache.get_or_load(index_path, effective_theme)
+        if status != 200 or entry is None:
             self._send_text(
                 503,
-                "Swarm Board UI is not built yet (missing swarm_board/ui/index.html).\n",
+                err or "Swarm Board UI is not built yet (missing swarm_board/ui/index.html).\n",
                 head_only=head_only,
             )
             return
-        try:
-            data = index_path.read_bytes()
-        except OSError as exc:
-            self._send_text(503, f"Unable to read UI index: {exc}\n", head_only=head_only)
-            return
-        self.close_connection = True
-        self.send_response(200)
-        self.send_header("Content-Type", "text/html; charset=utf-8")
-        self.send_header("Content-Length", str(len(data)))
-        self.send_header("Cache-Control", "no-store")
-        self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header("Connection", "close")
-        self.end_headers()
-        if not head_only:
-            self.wfile.write(data)
+        self._send_cached_response(entry, cache_control="no-store", head_only=head_only)
 
     def _serve_health(self, *, head_only: bool) -> None:
         hosts = (
@@ -1041,6 +1560,7 @@ class SwarmBoardRequestHandler(BaseHTTPRequestHandler):
             "clients": self.server.sse_hub.client_count(),
             "flows_count": self.server.get_flows_count(),
             "activeCount": self.server.get_active_count(),
+            "theme": self.server.default_theme,
             "version": SERVER_VERSION,
         }
         self._send_json(200, payload, head_only=head_only)
@@ -1048,42 +1568,262 @@ class SwarmBoardRequestHandler(BaseHTTPRequestHandler):
     def _serve_flows(self, params: dict[str, list[str]], *, head_only: bool) -> None:
         force_raw = (params.get("force", [""])[0] or "").strip().lower()
         force = force_raw in ("1", "true", "yes")
+        view = (params.get("view", [""])[0] or "").strip().lower()
+        is_summary = view == "summary"
         reg = self.server.registry
-        flows = reg.list_flows(force=force)
-        payload = {
-            "ok": True,
-            "envId": _resolve_env_id(reg),
-            "snapshot": _format_snapshot_time(),
-            "flows": flows,
-            "activeCount": _count_active_from_registry(reg, flows),
-            "errors": dict(getattr(reg, "last_errors", {}) or {}),
-        }
-        self._send_json(200, payload, head_only=head_only)
+        snap_ver, _ = _refresh_snapshot_meta(reg, force=force)
+        list_summary = getattr(reg, "list_flows_summary", None)
+        use_summary = is_summary and callable(list_summary)
+        route_key = ("flows", "summary" if use_summary else "full", _registry_rate_sig(reg))
+
+        def _build() -> dict[str, Any]:
+            read_force = False if snap_ver is not None else force
+            flows = (
+                list_summary(force=read_force)
+                if use_summary and callable(list_summary)
+                else reg.list_flows(force=read_force)
+            )
+            payload: dict[str, Any] = {
+                "ok": True,
+                "version": snap_ver if snap_ver is not None else 0,
+                "envId": _resolve_env_id(reg),
+                "snapshot": _format_snapshot_time(),
+                "flows": flows,
+                "activeCount": _count_active_from_registry(reg, flows),
+                "errors": dict(getattr(reg, "last_errors", {}) or {}),
+            }
+            if use_summary:
+                payload["view"] = "summary"
+            return payload
+
+        self._serve_cached_json(snap_ver, route_key, _build, head_only=head_only)
 
     def _serve_active(self, params: dict[str, list[str]], *, head_only: bool) -> None:
         force_raw = (params.get("force", [""])[0] or "").strip().lower()
         force = force_raw in ("1", "true", "yes")
         reg = self.server.registry
-        threads = _resolve_active_threads(reg, force=force)
-        payload = {
-            "ok": True,
-            "envId": _resolve_env_id(reg),
-            "snapshot": _format_snapshot_time(),
-            "threads": threads,
-            "liveCount": sum(1 for t in threads if isinstance(t, dict) and t.get("isLive")),
-            "errors": dict(getattr(reg, "last_errors", {}) or {}),
-        }
-        self._send_json(200, payload, head_only=head_only)
+        snap_ver, _ = _refresh_snapshot_meta(reg, force=force)
+
+        def _build() -> dict[str, Any]:
+            read_force = False if snap_ver is not None else force
+            threads = _resolve_active_threads(reg, force=read_force)
+            return {
+                "ok": True,
+                "version": snap_ver if snap_ver is not None else 0,
+                "envId": _resolve_env_id(reg),
+                "snapshot": _format_snapshot_time(),
+                "threads": threads,
+                "liveCount": sum(1 for t in threads if isinstance(t, dict) and t.get("isLive")),
+                "errors": dict(getattr(reg, "last_errors", {}) or {}),
+            }
+
+        self._serve_cached_json(
+            snap_ver,
+            ("active", _registry_rate_sig(reg)),
+            _build,
+            head_only=head_only,
+        )
+
+    def _serve_agents(self, params: dict[str, list[str]], *, head_only: bool) -> None:
+        def _opt_str(key: str) -> str | None:
+            raw = (params.get(key, [""])[0] or "").strip()
+            return raw or None
+
+        def _opt_csv(key: str) -> str | None:
+            vals = [v.strip() for v in params.get(key, ()) if v.strip()]
+            return ",".join(vals) or None
+
+        def _opt_float(key: str) -> tuple[bool, float | None]:
+            raw = (params.get(key, [""])[0] or "").strip()
+            if not raw:
+                return True, None
+            try:
+                val = float(raw)
+            except ValueError:
+                return False, None
+            if not math.isfinite(val):
+                return False, None
+            return True, val
+
+        ok_cost, min_cost = _opt_float("min_cost")
+        if not ok_cost:
+            self._send_json(400, {"ok": False, "error": "Invalid min_cost parameter"}, head_only=head_only)
+            return
+        ok_dur, min_dur = _opt_float("min_dur")
+        if not ok_dur:
+            self._send_json(400, {"ok": False, "error": "Invalid min_dur parameter"}, head_only=head_only)
+            return
+
+        limit_raw = (params.get("limit", ["100"])[0] or "").strip()
+        try:
+            limit = int(limit_raw) if limit_raw != "" else 100
+        except ValueError:
+            self._send_json(400, {"ok": False, "error": "Invalid limit parameter"}, head_only=head_only)
+            return
+        if limit < 1:
+            self._send_json(400, {"ok": False, "error": "limit must be >= 1"}, head_only=head_only)
+            return
+        limit = min(limit, 1000)
+
+        offset_raw = (params.get("offset", ["0"])[0] or "").strip()
+        try:
+            offset = int(offset_raw) if offset_raw != "" else 0
+        except ValueError:
+            self._send_json(400, {"ok": False, "error": "Invalid offset parameter"}, head_only=head_only)
+            return
+        if offset < 0:
+            self._send_json(400, {"ok": False, "error": "offset must be >= 0"}, head_only=head_only)
+            return
+        offset = min(offset, 100_000)
+
+        q = _opt_str("q")
+        state = _opt_csv("state")
+        lab = _opt_csv("lab")
+        model = _opt_csv("model")
+        effort = _opt_csv("effort")
+        role = _opt_csv("role")
+        harness = _opt_csv("harness")
+        project = _opt_csv("project")
+        flow_id = _opt_str("flow_id") or _opt_str("flow")
+        error_kind = _opt_csv("error_kind")
+        live_only = (params.get("live_only", [""])[0] or "").strip().lower() in ("1", "true", "yes")
+        sort = (_opt_str("sort") or "recent").lower()
+        order = (_opt_str("order") or "desc").lower()
+        force = (params.get("force", [""])[0] or "").strip().lower() in ("1", "true", "yes")
+
+        reg = self.server.registry
+        snap_ver, _ = _refresh_snapshot_meta(reg, force=force)
+        route_key = (
+            "agents",
+            q,
+            state,
+            lab,
+            model,
+            effort,
+            role,
+            harness,
+            project,
+            flow_id,
+            error_kind,
+            min_cost,
+            min_dur,
+            live_only,
+            sort,
+            order,
+            limit,
+            offset,
+            _registry_rate_sig(reg),
+        )
+
+        def _build() -> dict[str, Any]:
+            query_fn = getattr(reg, "query_agents", None)
+            if callable(query_fn):
+                res = query_fn(
+                    q=q,
+                    state=state,
+                    lab=lab,
+                    model=model,
+                    effort=effort,
+                    role=role,
+                    harness=harness,
+                    project=project,
+                    flow_id=flow_id,
+                    error_kind=error_kind,
+                    min_cost=min_cost,
+                    min_dur=min_dur,
+                    live_only=live_only,
+                    sort=sort,
+                    order=order,
+                    limit=limit,
+                    offset=offset,
+                )
+            else:
+                res = {"ok": True, "total": 0, "offset": offset, "limit": limit, "items": [], "facets": {}}
+            return {
+                "ok": bool(res.get("ok", True)),
+                "total": int(res.get("total", 0)),
+                "offset": int(res.get("offset", offset)),
+                "limit": int(res.get("limit", limit)),
+                "items": list(res.get("items") or ()),
+                "facets": dict(res.get("facets") or {}),
+                "snapshot": _format_snapshot_time(),
+                "version": snap_ver if snap_ver is not None else 0,
+            }
+
+        self._serve_cached_json(snap_ver, route_key, _build, head_only=head_only)
 
     def _serve_single_flow(self, flow_id: str, *, head_only: bool) -> None:
         if not flow_id:
             self._send_json(404, {"ok": False, "error": "Flow not found"}, head_only=head_only)
             return
-        flow = self.server.registry.get_flow(flow_id)
-        if flow is None:
+        reg = self.server.registry
+        snap_ver, snap = _refresh_snapshot_meta(reg, force=False)
+        if snap is not None and hasattr(snap, "flow_by_id") and flow_id not in snap.flow_by_id:
             self._send_json(404, {"ok": False, "error": "Flow not found"}, head_only=head_only)
             return
-        self._send_json(200, {"ok": True, "flow": flow}, head_only=head_only)
+
+        route_key = ("flow", flow_id, _registry_rate_sig(reg))
+        full_key = (snap_ver, route_key) if snap_ver is not None else None
+        entry: _CachedResponse | None = (
+            self.server.response_cache.get(full_key) if full_key is not None else None
+        )
+        if entry is None:
+            flow = reg.get_flow(flow_id)
+            if flow is None:
+                self._send_json(404, {"ok": False, "error": "Flow not found"}, head_only=head_only)
+                return
+            raw = json.dumps(
+                {"ok": True, "flow": flow},
+                separators=(",", ":"),
+                ensure_ascii=False,
+            ).encode("utf-8")
+            entry = _build_cached_response(
+                raw,
+                content_type="application/json; charset=utf-8",
+                version_prefix=f"v{snap_ver}" if snap_ver is not None else None,
+            )
+            if full_key is not None:
+                self.server.response_cache.put(full_key, entry)
+        self._send_cached_response(entry, cache_control="no-cache", head_only=head_only)
+
+    def _serve_flow_timeline(self, flow_id: str, *, head_only: bool) -> None:
+        if not flow_id:
+            self._send_json(404, {"ok": False, "error": "Flow not found"}, head_only=head_only)
+            return
+        reg = self.server.registry
+        snap_ver, snap = _refresh_snapshot_meta(reg, force=False)
+        if snap is not None and hasattr(snap, "flow_by_id") and flow_id not in snap.flow_by_id:
+            self._send_json(404, {"ok": False, "error": "Flow not found"}, head_only=head_only)
+            return
+
+        get_tl = getattr(reg, "get_flow_timeline", None)
+        if not callable(get_tl):
+            self._send_json(404, {"ok": False, "error": "Flow timeline unavailable"}, head_only=head_only)
+            return
+
+        route_key = ("flow_timeline", flow_id)
+        full_key = (snap_ver, route_key) if snap_ver is not None else None
+        entry: _CachedResponse | None = (
+            self.server.response_cache.get(full_key) if full_key is not None else None
+        )
+        if entry is None:
+            tl = get_tl(flow_id)
+            if tl is None:
+                self._send_json(404, {"ok": False, "error": "Flow not found"}, head_only=head_only)
+                return
+            raw = json.dumps(
+                {"ok": True, "timeline": tl},
+                separators=(",", ":"),
+                ensure_ascii=False,
+            ).encode("utf-8")
+            entry = _build_cached_response(
+                raw,
+                content_type="application/json; charset=utf-8",
+                version_prefix=f"v{snap_ver}" if snap_ver is not None else None,
+            )
+            if full_key is not None:
+                self.server.response_cache.put(full_key, entry)
+        self._send_cached_response(entry, cache_control="no-cache", head_only=head_only)
 
     def _serve_stats(self, params: dict[str, list[str]], *, head_only: bool) -> None:
         scope = (params.get("scope", ["all"])[0] or "all").strip() or "all"
@@ -1092,20 +1832,61 @@ class SwarmBoardRequestHandler(BaseHTTPRequestHandler):
         lab = (params.get("lab", [""])[0] or "").strip() or None
 
         reg = self.server.registry
-        get_stats = getattr(reg, "get_stats", None)
-        if callable(get_stats):
-            res = get_stats(scope=scope, flow_id=flow_id, rng=rng, lab=lab)
+        custom_stats_fn = getattr(reg, "__dict__", {}).get("get_stats")
+        if callable(custom_stats_fn):
+            res = custom_stats_fn(scope=scope, flow_id=flow_id, rng=rng, lab=lab)
             if isinstance(res, dict) and res.get("ok") is False:
                 self._send_json(404, res, head_only=head_only)
                 return
-            if isinstance(res, dict) and "ok" in res and "stats" in res:
-                self._send_json(200, res, head_only=head_only)
-                return
-            self._send_json(200, {"ok": True, "stats": res}, head_only=head_only)
+            payload = (
+                res
+                if isinstance(res, dict) and "ok" in res and "stats" in res
+                else {"ok": True, "stats": res}
+            )
+            raw = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+            entry = _build_cached_response(raw, content_type="application/json; charset=utf-8")
+            self._send_cached_response(entry, cache_control="no-cache", head_only=head_only)
             return
 
-        stats = _compute_fallback_stats(reg, scope=scope, flow_id=flow_id, rng=rng, lab=lab)
-        self._send_json(200, {"ok": True, "stats": stats}, head_only=head_only)
+        snap_ver, snap = _refresh_snapshot_meta(reg, force=False)
+        cfg = getattr(reg, "config", None)
+        now_cfg = cfg.get("now_ts") if isinstance(cfg, dict) else None
+        if now_cfg is not None:
+            stats_bucket: Any = ("cfg", float(now_cfg))
+        elif snap is not None and getattr(snap, "has_live", False):
+            stats_bucket = ("live", int(time.time() // 10))
+        elif rng in ("24h", "7d"):
+            stats_bucket = ("win", int(time.time() // 60))
+        else:
+            stats_bucket = ("all", 0)
+
+        route_key = ("stats", scope, flow_id, rng, lab, _registry_rate_sig(reg), stats_bucket)
+        full_key = (snap_ver, route_key) if snap_ver is not None else None
+        entry = self.server.response_cache.get(full_key) if full_key is not None else None
+        if entry is None:
+            get_stats = getattr(reg, "get_stats", None)
+            if callable(get_stats):
+                res = get_stats(scope=scope, flow_id=flow_id, rng=rng, lab=lab)
+                if isinstance(res, dict) and res.get("ok") is False:
+                    self._send_json(404, res, head_only=head_only)
+                    return
+                payload = (
+                    res
+                    if isinstance(res, dict) and "ok" in res and "stats" in res
+                    else {"ok": True, "stats": res}
+                )
+            else:
+                stats = _compute_fallback_stats(reg, scope=scope, flow_id=flow_id, rng=rng, lab=lab)
+                payload = {"ok": True, "stats": stats}
+            raw = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+            entry = _build_cached_response(
+                raw,
+                content_type="application/json; charset=utf-8",
+                version_prefix=f"v{snap_ver}" if snap_ver is not None else None,
+            )
+            if full_key is not None:
+                self.server.response_cache.put(full_key, entry)
+        self._send_cached_response(entry, cache_control="no-cache", head_only=head_only)
 
     def _serve_output(self, flow_id: str, output_id: str, *, head_only: bool) -> None:
         res = self.server.registry.get_output(flow_id, output_id)
@@ -1208,7 +1989,7 @@ class SwarmBoardRequestHandler(BaseHTTPRequestHandler):
                 return
 
             length = end - start + 1
-            self.close_connection = True
+            keep_alive = self._should_keep_alive(206)
             self.send_response(206)
             self.send_header("Content-Type", content_type)
             self.send_header("Accept-Ranges", "bytes")
@@ -1216,21 +1997,21 @@ class SwarmBoardRequestHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(length))
             self.send_header("Cache-Control", "no-store")
             self.send_header("X-Content-Type-Options", "nosniff")
-            self.send_header("Connection", "close")
+            self._write_connection_headers(keep_alive=keep_alive)
             self.end_headers()
             if head_only:
                 return
             self._stream_file_slice(resolved, start, length)
             return
 
-        self.close_connection = True
+        keep_alive = self._should_keep_alive(200)
         self.send_response(200)
         self.send_header("Content-Type", content_type)
         self.send_header("Accept-Ranges", "bytes")
         self.send_header("Content-Length", str(total_size))
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header("Connection", "close")
+        self._write_connection_headers(keep_alive=keep_alive)
         self.end_headers()
         if head_only:
             return
@@ -1244,6 +2025,7 @@ class SwarmBoardRequestHandler(BaseHTTPRequestHandler):
             while remaining > 0:
                 chunk = fh.read(min(_STREAM_CHUNK_BYTES, remaining))
                 if not chunk:
+                    self.close_connection = True
                     break
                 self.wfile.write(chunk)
                 remaining -= len(chunk)
@@ -1293,7 +2075,21 @@ class SwarmBoardRequestHandler(BaseHTTPRequestHandler):
             _LOGGER.debug("Initial SSE snapshot_digest error: %s", exc)
             initial_digest = ""
 
-        client_q = self.server.sse_hub.register(initial_digest)
+        ver_fn = getattr(self.server.registry, "snapshot_version", None)
+        try:
+            initial_version = int(ver_fn()) if callable(ver_fn) else None
+        except Exception:  # noqa: BLE001
+            initial_version = None
+        try:
+            initial_active: int | None = _count_active_from_registry(self.server.registry)
+        except Exception:  # noqa: BLE001
+            initial_active = None
+
+        client_q = self.server.sse_hub.register(
+            initial_digest,
+            initial_version=initial_version,
+            initial_active_count=initial_active,
+        )
         if client_q is None:
             self._send_json(503, {"ok": False, "error": "Server is shutting down"})
             return
@@ -1313,7 +2109,14 @@ class SwarmBoardRequestHandler(BaseHTTPRequestHandler):
                 self.connection.settimeout(max(10.0, heartbeat_s + 5.0))
             except OSError:
                 pass
-            ready_frame = _format_sse_event("ready", {"digest": initial_digest, "ts": time.time()})
+            ready_payload: dict[str, Any] = {
+                "digest": initial_digest,
+                "snapshot": initial_digest,
+                "ts": time.time(),
+            }
+            if initial_version is not None:
+                ready_payload["version"] = initial_version
+            ready_frame = _format_sse_event("ready", ready_payload)
             self.wfile.write(ready_frame)
             self.wfile.flush()
 
@@ -1356,6 +2159,9 @@ class _LoopbackCompanionServer(ThreadingHTTPServer):
         self.allowed_hosts = primary.allowed_hosts
         self.bind_host = primary.bind_host
         self.bound_port = primary.bound_port
+        self.default_theme = primary.default_theme
+        self.response_cache = primary.response_cache
+        self.index_cache = primary.index_cache
         super().__init__(server_address, SwarmBoardRequestHandler)
 
     def touch_activity(self) -> None:
@@ -1391,11 +2197,15 @@ class SwarmBoardHTTPServer(ThreadingHTTPServer):
         sse_poll_interval_s: float = DEFAULT_SSE_POLL_S,
         sse_heartbeat_interval_s: float = DEFAULT_SSE_HEARTBEAT_S,
         allowed_hosts: Iterable[str] | None = None,
+        default_theme: str = DEFAULT_THEME,
     ) -> None:
         self.registry = registry
         self.ui_dir = Path(ui_dir) if ui_dir is not None else DEFAULT_UI_DIR
         self.idle_seconds = max(0.0, float(idle_seconds))
         self.sse_heartbeat_interval_s = max(0.05, float(sse_heartbeat_interval_s))
+        self.default_theme = resolve_default_theme(default_theme, use_env_and_config=False)
+        self.response_cache = _ResponseCache(maxsize=_RESPONSE_CACHE_MAX)
+        self.index_cache = _IndexCache(maxsize=_INDEX_CACHE_MAX)
         self.started_monotonic = time.monotonic()
         self._activity_lock = threading.Lock()
         self._last_activity = self.started_monotonic
@@ -1578,9 +2388,15 @@ def _bind_server_socket(
     sse_poll_interval_s: float = DEFAULT_SSE_POLL_S,
     sse_heartbeat_interval_s: float = DEFAULT_SSE_HEARTBEAT_S,
     allowed_hosts: Iterable[str] | None = None,
+    theme: str | None = None,
 ) -> SwarmBoardHTTPServer:
     """Create and bind SwarmBoardHTTPServer strictly on loopback or Tailscale+loopback."""
     bind_host = resolve_bind_host(host, use_env_and_config=False)
+    resolved_theme = (
+        resolve_default_theme(theme, use_env_and_config=False)
+        if theme is not None
+        else DEFAULT_THEME
+    )
     resolved_port = resolve_port(port, use_env=True)
     if resolved_port is not None:
         candidate_ports = [resolved_port]
@@ -1599,6 +2415,7 @@ def _bind_server_socket(
                     sse_poll_interval_s=sse_poll_interval_s,
                     sse_heartbeat_interval_s=sse_heartbeat_interval_s,
                     allowed_hosts=allowed_hosts,
+                    default_theme=resolved_theme,
                 )
                 try:
                     companion = _LoopbackCompanionServer((BIND_HOST, primary.bound_port), primary)
@@ -1623,6 +2440,7 @@ def _bind_server_socket(
                 sse_poll_interval_s=sse_poll_interval_s,
                 sse_heartbeat_interval_s=sse_heartbeat_interval_s,
                 allowed_hosts=allowed_hosts,
+                default_theme=resolved_theme,
             )
             if bind_host != BIND_HOST:
                 companion = _LoopbackCompanionServer((BIND_HOST, primary.bound_port), primary)
@@ -1650,6 +2468,7 @@ def create_server(
     sse_poll_interval_s: float = DEFAULT_SSE_POLL_S,
     sse_heartbeat_interval_s: float = DEFAULT_SSE_HEARTBEAT_S,
     allowed_hosts: Iterable[str] | None = None,
+    theme: str | None = None,
 ) -> SwarmBoardHTTPServer:
     """Build a ready-to-serve SwarmBoardHTTPServer instance bound to loopback or Tailscale."""
     reg = registry if registry is not None else BoardRegistry()
@@ -1663,6 +2482,7 @@ def create_server(
         sse_poll_interval_s=sse_poll_interval_s,
         sse_heartbeat_interval_s=sse_heartbeat_interval_s,
         allowed_hosts=allowed_hosts,
+        theme=theme,
     )
 
 
@@ -1769,6 +2589,7 @@ _UNIT_ENV_OVERRIDES = (
     "SWARM_BOARD_IDLE_SECONDS",
     "SWARM_BOARD_STATE_DIR",
     "SWARM_BOARD_CONFIG",
+    "SWARM_BOARD_THEME",
     "XDG_CACHE_HOME",
 )
 
@@ -1780,11 +2601,12 @@ def _use_systemd_unit(
     idle_seconds: float | None,
     state_dir: Path | None,
     ui_dir: Path | None,
+    theme: str | None = None,
 ) -> bool:
     """True for default launches on Linux with systemctl; overrides keep the direct spawn path."""
     if not sys.platform.startswith("linux") or shutil.which("systemctl") is None:
         return False
-    if any(v is not None for v in (host, port, idle_seconds, state_dir, ui_dir)):
+    if any(v is not None for v in (host, port, idle_seconds, state_dir, ui_dir, theme)):
         return False
     return not any(key in os.environ for key in _UNIT_ENV_OVERRIDES)
 
@@ -1824,6 +2646,7 @@ def _spawn_detached_server(
     idle_seconds: float,
     explicit_state_dir: Path | None,
     ui_dir: Path | None,
+    theme: str | None = None,
 ) -> subprocess.Popen[bytes]:
     state_dir.mkdir(parents=True, exist_ok=True)
     log_path = state_dir / "server.log"
@@ -1835,6 +2658,8 @@ def _spawn_detached_server(
         cmd.extend(["--state-dir", str(explicit_state_dir)])
     if ui_dir is not None:
         cmd.extend(["--ui-dir", str(ui_dir)])
+    if theme is not None:
+        cmd.extend(["--theme", theme])
 
     env = os.environ.copy()
     env["SWARM_BOARD_STATE_DIR"] = str(state_dir)
@@ -1871,6 +2696,8 @@ def _try_reuse_existing(
     timeout: float,
     config: dict[str, Any] | None = None,
     fallback_default_port: bool = False,
+    resolved_theme: str = DEFAULT_THEME,
+    explicit_theme: str | None = None,
 ) -> dict[str, Any] | None:
     """Check server.json (and explicit/fallback port) for a live healthy server on requested_host."""
     data = _read_json_file(state_file)
@@ -1886,14 +2713,31 @@ def _try_reuse_existing(
             if health is not None:
                 port = int(health["port"])
                 resp_host = str(health.get("host") or entry_host)
+                running_theme = str(health.get("theme") or DEFAULT_THEME).strip().lower()
+                if running_theme not in VALID_THEMES:
+                    running_theme = DEFAULT_THEME
+                url_explicit = explicit_theme
+                if url_explicit is None and resolved_theme != running_theme:
+                    url_explicit = resolved_theme
                 return {
                     "ok": True,
                     "host": resp_host,
                     "port": port,
-                    "url": f"http://{resp_host}:{port}",
-                    "local_url": f"http://{BIND_HOST}:{port}",
+                    "url": _format_board_url(
+                        resp_host,
+                        port,
+                        resolved_theme=resolved_theme,
+                        explicit_theme=url_explicit,
+                    ),
+                    "local_url": _format_board_url(
+                        BIND_HOST,
+                        port,
+                        resolved_theme=resolved_theme,
+                        explicit_theme=url_explicit,
+                    ),
                     "pid": int(health["pid"]),
                     "started": False,
+                    "theme": resolved_theme,
                     "open_in_preview": resolve_open_in_preview(resp_host, config=config),
                 }
 
@@ -1909,14 +2753,31 @@ def _try_reuse_existing(
             resp_host = str(health.get("host") or requested_host)
             if resp_host == requested_host:
                 port = int(health["port"])
+                running_theme = str(health.get("theme") or DEFAULT_THEME).strip().lower()
+                if running_theme not in VALID_THEMES:
+                    running_theme = DEFAULT_THEME
+                url_explicit = explicit_theme
+                if url_explicit is None and resolved_theme != running_theme:
+                    url_explicit = resolved_theme
                 return {
                     "ok": True,
                     "host": resp_host,
                     "port": port,
-                    "url": f"http://{resp_host}:{port}",
-                    "local_url": f"http://{BIND_HOST}:{port}",
+                    "url": _format_board_url(
+                        resp_host,
+                        port,
+                        resolved_theme=resolved_theme,
+                        explicit_theme=url_explicit,
+                    ),
+                    "local_url": _format_board_url(
+                        BIND_HOST,
+                        port,
+                        resolved_theme=resolved_theme,
+                        explicit_theme=url_explicit,
+                    ),
                     "pid": int(health["pid"]),
                     "started": False,
+                    "theme": resolved_theme,
                     "open_in_preview": resolve_open_in_preview(resp_host, config=config),
                 }
     return None
@@ -1977,12 +2838,14 @@ def ensure_server(
     idle_seconds: float | None = None,
     ui_dir: Path | None = None,
     timeout_s: float = _ENSURE_TIMEOUT_S,
+    theme: str | None = None,
 ) -> dict[str, Any]:
     """Ensure a single Swarm Board server instance is healthy, spawning detached if needed."""
     cfg = load_user_config()
     target_host = resolve_bind_host(host, use_env_and_config=True, config=cfg)
     resolved_port = resolve_port(port, use_env=True)
     resolved_idle = resolve_idle_seconds(idle_seconds, use_env_and_config=True, config=cfg)
+    resolved_theme = resolve_default_theme(theme, use_env_and_config=True, config=cfg)
 
     resolved_state = get_state_dir(state_dir)
     resolved_state.mkdir(parents=True, exist_ok=True)
@@ -2002,6 +2865,8 @@ def ensure_server(
                 timeout=_HEALTH_PROBE_TIMEOUT_S,
                 config=cfg,
                 fallback_default_port=fallback_default_port,
+                resolved_theme=resolved_theme,
+                explicit_theme=theme,
             )
             if reused is not None:
                 return reused
@@ -2011,7 +2876,12 @@ def ensure_server(
             proc: subprocess.Popen[bytes] | None = None
             watch_pid: int | None = None
             if _use_systemd_unit(
-                host=host, port=port, idle_seconds=idle_seconds, state_dir=state_dir, ui_dir=ui_dir
+                host=host,
+                port=port,
+                idle_seconds=idle_seconds,
+                state_dir=state_dir,
+                ui_dir=ui_dir,
+                theme=theme,
             ):
                 # Starting a running unit is a no-op, so this cannot launch a second server.
                 # server.json is left alone: a failed probe must not erase the record of a live server.
@@ -2028,6 +2898,7 @@ def ensure_server(
                         idle_seconds=resolved_idle,
                         explicit_state_dir=state_dir,
                         ui_dir=ui_dir,
+                        theme=resolved_theme,
                     )
                     watch_pid = proc.pid
                     _atomic_write_json(
@@ -2046,6 +2917,8 @@ def ensure_server(
                         timeout=_HEALTH_PROBE_TIMEOUT_S,
                         config=cfg,
                         fallback_default_port=fallback_default_port,
+                        resolved_theme=resolved_theme,
+                        explicit_theme=theme,
                     )
                     if race_reused is not None:
                         return race_reused
@@ -2076,10 +2949,21 @@ def ensure_server(
                                 "ok": True,
                                 "host": resp_host,
                                 "port": out_port,
-                                "url": f"http://{resp_host}:{out_port}",
-                                "local_url": f"http://{BIND_HOST}:{out_port}",
+                                "url": _format_board_url(
+                                    resp_host,
+                                    out_port,
+                                    resolved_theme=resolved_theme,
+                                    explicit_theme=theme,
+                                ),
+                                "local_url": _format_board_url(
+                                    BIND_HOST,
+                                    out_port,
+                                    resolved_theme=resolved_theme,
+                                    explicit_theme=theme,
+                                ),
                                 "pid": int(health["pid"]),
                                 "started": True,
+                                "theme": resolved_theme,
                                 "open_in_preview": resolve_open_in_preview(resp_host, config=cfg),
                             }
                 elif data is None and (
@@ -2108,10 +2992,21 @@ def ensure_server(
                                 "ok": True,
                                 "host": resp_host,
                                 "port": out_port,
-                                "url": f"http://{resp_host}:{out_port}",
-                                "local_url": f"http://{BIND_HOST}:{out_port}",
+                                "url": _format_board_url(
+                                    resp_host,
+                                    out_port,
+                                    resolved_theme=resolved_theme,
+                                    explicit_theme=theme,
+                                ),
+                                "local_url": _format_board_url(
+                                    BIND_HOST,
+                                    out_port,
+                                    resolved_theme=resolved_theme,
+                                    explicit_theme=theme,
+                                ),
                                 "pid": int(health["pid"]),
                                 "started": True,
+                                "theme": resolved_theme,
                                 "open_in_preview": resolve_open_in_preview(resp_host, config=cfg),
                             }
 
@@ -2124,6 +3019,7 @@ def ensure_server(
                         idle_seconds=resolved_idle,
                         explicit_state_dir=state_dir,
                         ui_dir=ui_dir,
+                        theme=resolved_theme,
                     )
                     watch_pid = proc.pid
                     _atomic_write_json(
@@ -2147,6 +3043,7 @@ def hook_ensure_server(
     port: int | None = None,
     idle_seconds: float | None = None,
     ui_dir: Path | None = None,
+    theme: str | None = None,
 ) -> dict[str, Any]:
     """Fast non-blocking hook entrypoint: spawns server if needed and returns {} immediately."""
     cfg = load_user_config()
@@ -2154,8 +3051,9 @@ def hook_ensure_server(
         target_host = resolve_bind_host(host, use_env_and_config=True, config=cfg)
         resolved_port = resolve_port(port, use_env=True)
         resolved_idle = resolve_idle_seconds(idle_seconds, use_env_and_config=True, config=cfg)
+        resolved_theme = resolve_default_theme(theme, use_env_and_config=True, config=cfg)
     except (ValueError, RuntimeError) as exc:
-        _LOGGER.debug("Hook host/port/idle resolution failed: %s", exc)
+        _LOGGER.debug("Hook host/port/idle/theme resolution failed: %s", exc)
         return {}
 
     resolved_state = get_state_dir(state_dir)
@@ -2179,11 +3077,18 @@ def hook_ensure_server(
                 timeout=_HOOK_PROBE_TIMEOUT_S,
                 config=cfg,
                 fallback_default_port=fallback_default_port,
+                resolved_theme=resolved_theme,
+                explicit_theme=theme,
             ) is not None:
                 return {}
             _stop_mismatched_host_if_verified(state_file, target_host, wait_s=0.2)
             if _use_systemd_unit(
-                host=host, port=port, idle_seconds=idle_seconds, state_dir=state_dir, ui_dir=ui_dir
+                host=host,
+                port=port,
+                idle_seconds=idle_seconds,
+                state_dir=state_dir,
+                ui_dir=ui_dir,
+                theme=theme,
             ):
                 # Queued with --no-block (this hook holds ensure.lock). server.json is left alone: a failed
                 # probe must not erase the record of a live server.
@@ -2202,6 +3107,7 @@ def hook_ensure_server(
                 idle_seconds=resolved_idle,
                 explicit_state_dir=state_dir,
                 ui_dir=ui_dir,
+                theme=resolved_theme,
             )
             _atomic_write_json(
                 starting_file,
@@ -2366,11 +3272,13 @@ def run_server(
     registry: Any | None = None,
     force_refresh: bool = False,
     allowed_hosts: Iterable[str] | None = None,
+    theme: str | None = None,
 ) -> int:
     """Run the Swarm Board HTTP/SSE server until signal or idle auto-exit."""
     cfg = load_user_config()
     bind_host = resolve_bind_host(host, use_env_and_config=True, config=cfg)
     resolved_idle = resolve_idle_seconds(idle_seconds, use_env_and_config=True, config=cfg)
+    resolved_theme = resolve_default_theme(theme, use_env_and_config=True, config=cfg)
 
     resolved_state = get_state_dir(state_dir)
     state_file = resolved_state / "server.json"
@@ -2395,6 +3303,7 @@ def run_server(
             ui_dir=ui_dir,
             idle_seconds=resolved_idle,
             allowed_hosts=allowed_hosts,
+            theme=resolved_theme,
         )
         if force_refresh:
             try:
@@ -2410,6 +3319,7 @@ def run_server(
                 "port": server.bound_port,
                 "url": f"http://{server.bind_host}:{server.bound_port}",
                 "local_url": f"http://{BIND_HOST}:{server.bound_port}",
+                "theme": server.default_theme,
                 "started_at": datetime.now(tz=timezone.utc)
                 .isoformat(timespec="seconds")
                 .replace("+00:00", "Z"),
@@ -2520,6 +3430,12 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Warm initial BoardRegistry flow snapshot on startup.",
     )
+    parser.add_argument(
+        "--theme",
+        choices=("night", "day", "nocturne"),
+        default=None,
+        help="Default UI theme ('night', 'day', or 'nocturne'; defaults to SWARM_BOARD_THEME, config, or 'night').",
+    )
     return parser
 
 
@@ -2552,6 +3468,7 @@ def main(argv: list[str] | None = None) -> int:
             port=args.port,
             idle_seconds=args.idle_seconds,
             ui_dir=ui_dir,
+            theme=args.theme,
         )
         sys.stdout.write(json.dumps(res) + "\n")
         sys.stdout.flush()
@@ -2565,6 +3482,7 @@ def main(argv: list[str] | None = None) -> int:
                 port=args.port,
                 idle_seconds=args.idle_seconds,
                 ui_dir=ui_dir,
+                theme=args.theme,
             )
             sys.stdout.write(json.dumps(res) + "\n")
             sys.stdout.flush()
@@ -2582,6 +3500,7 @@ def main(argv: list[str] | None = None) -> int:
             state_dir=state_dir,
             ui_dir=ui_dir,
             force_refresh=bool(args.force_refresh),
+            theme=args.theme,
         )
     except (ValueError, RuntimeError) as exc:
         sys.stderr.write(f"Error: {exc}\n")

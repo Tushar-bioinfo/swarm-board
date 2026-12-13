@@ -1,4 +1,6 @@
-// ===== md.js =====
+// ===== md.js · markdown → calm editorial HTML; citations and mentions become buttons =====
+const PRE = 'controls preload="metadata"', D_ = (c, h) => `<div${c ? ` class="${c}"` : ''}>${h}</div>`, S_ = (c, h) => `<span${c ? ` class="${c}"` : ''}>${h}</span>`, JN = (a, f, s = '') => a.map(f).join(s);
+let MD_FID = null;
 const NMC = /^[-+$~≈<>]?\s?[\d][\d,.]*\s?(%|x|×|s|ms|min|MB|KB|GB|M|K|B|h)?$/,
   VEX = /\.(mp4|webm|mov)(\?.*)?$/i, AEX = /\.(wav|mp3|ogg|m4a)(\?.*)?$/i,
   slug = (t, n) => 'h-' + t.toLowerCase().replace(/<[^>]+>/g, '').replace(/[^\w]+/g, '-').replace(/^-|-$/g, '').slice(0, 40) + '-' + n,
@@ -8,9 +10,10 @@ function inl(s) {
   const code = [];
   s = E(String(s == null ? '' : s).replace(/`([^`]+)`/g, (m, c) => (code.push(`<code>${E(c)}</code>`), '\u0000' + (code.length - 1) + '\u0000')));
   s = s.replace(/!\[([^\]]*)\]\(([^)\s]+)\)/g, (m, a, u) => {
-    const raw = u.replace(/&amp;/g, '&'), cf = flow(), src = /^https?:\/\//i.test(raw) ? raw : raw.startsWith('/api/raw') ? raw : cf ? rUrl(cf.id, raw) : '';
-    return VEX.test(raw) && src ? D_('media', `<video ${PRE} src="${E(src)}" aria-label="${a || 'Video'}"></video>`)
-      : AEX.test(raw) && src ? D_('media', `<audio ${PRE} src="${E(src)}" aria-label="${a || 'Audio'}"></audio>`) : S_('mist', `[image: ${a}]`);
+    const raw = u.replace(/&amp;/g, '&'), isData = /^data:image\//i.test(raw), src = isData ? raw : raw.startsWith('/api/raw') ? raw : MD_FID && !DEMO && !/^[a-z]+:/i.test(raw) ? rawUrl(MD_FID, raw) : '';
+    if (!src) return S_('soft', `[${VEX.test(raw) ? 'video' : AEX.test(raw) ? 'audio' : 'image'}: ${a || raw}]`);
+    return VEX.test(raw) ? D_('media', `<video ${PRE} src="${E(src)}" aria-label="${a || 'Video'}"></video>`)
+      : AEX.test(raw) ? D_('media', `<audio ${PRE} src="${E(src)}" aria-label="${a || 'Audio'}"></audio>`) : D_('media', `<img src="${E(src)}" alt="${a}" loading="lazy">`);
   });
   s = s.replace(/\[([^\]]+)\]\(([^)\s]+)(?:\s+&quot;[^)]*&quot;)?\)/g, (m, t, u) => (OKU.test(u.replace(/&amp;/g, '&')) ? `<a href="${u}" target="_blank" rel="noopener">${t}</a>` : t));
   s = s.replace(/&lt;(https?:\/\/[^\s&]+)&gt;/g, (m, u) => `<a href="${u}" target="_blank" rel="noopener">${u}</a>`);
@@ -33,7 +36,7 @@ function md(src) {
         const f = m[1], lang = m[2], body = []; i++;
         while (i < ls.length && !ls[i].trim().startsWith(f)) body.push(ls[i++]);
         i++;
-        o += `<pre data-raw="${E(body.join('\n'))}">${lang ? S_('lang', E(lang)) : ''}<button class="tbtn cp" data-copy="pre">Copy</button><code>${E(body.join('\n'))}</code></pre>`;
+        o += `<pre data-raw="${E(body.join('\n'))}">${lang ? S_('lang', E(lang)) : ''}<button class="qbtn cp" data-copy-pre="1">Copy</button><code>${E(body.join('\n'))}</code></pre>`;
         continue;
       }
       if ((m = l.match(/^(#{1,6})\s+(.*?)\s*#*\s*$/))) {
@@ -41,7 +44,7 @@ function md(src) {
         if (lv <= 3) heads.push({ id, lv, text: plain(h) });
         let j = i + 1;
         if (top && (lv === 2 || lv === 3)) { while (j < ls.length && !(ls[j].match(/^(#{1,3})\s/) && ls[j].match(/^#+/)[0].length <= lv)) j++; secs[id] = ls.slice(i, j).join('\n'); }
-        o += `<h${MN(lv, 4)} id="${id}">${h}${secs[id] ? `<button class="scp" data-sec="${id}">Copy section</button>` : ''}</h${MN(lv, 4)}>`;
+        o += `<h${MN(lv, 4)} id="${id}">${h}</h${MN(lv, 4)}>`;
         i++; continue;
       }
       if (isH(l)) { o += '<hr>'; i++; continue; }
@@ -97,13 +100,9 @@ function wTxt(el, re, mk, skip) {
     fr.append(s.slice(last)); t.replaceWith(fr);
   });
 }
-function cify(el, f) {
-  if (!el || !f) return 0;
+function cify(el, fid) {
+  if (!el || !fid) return 0;
   let n = 0;
-  wTxt(el, CRE, (m) => { n++; const b = CE('button'); b.className = 'cite'; b.type = 'button'; Object.assign(b.dataset, { p: m[1], a: m[2], b: m[3] || m[2], flow: f.id }); b.textContent = m[0]; return b; }, 'pre,.code,.cite,a,.scp');
+  wTxt(el, CRE, (m) => { n++; const b = DOC.createElement('button'); b.className = 'cite'; b.type = 'button'; Object.assign(b.dataset, { p: m[1], a: m[2], b: m[3] || m[2], flow: fid }); b.textContent = m[0]; return b; }, 'pre,.code,.cite,a');
   return n;
-}
-function mify(el, f) {
-  if (!el || !f) return;
-  wTxt(el, /@([\w-]+)/g, (m) => { const a = agOf(f, m[1]); if (!a) return m[0]; const b = CE('button'); b.className = 'ment'; b.type = 'button'; b.dataset.agent = a.id; b.style.color = labC(a.lab); b.textContent = m[0]; return b; }, 'pre,code,.ment');
 }
