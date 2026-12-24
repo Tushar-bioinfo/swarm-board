@@ -1,6 +1,7 @@
 ---
 name: swarm-board
 description: Launch and inspect the local Swarm Board multi-agent viewer (T3 delegations, Antigravity swarms, Claude teams/subagents, Codex, Grok, committee/orchestrate) and update verified API model pricing.
+disable-model-invocation: true
 ---
 
 # Swarm Board
