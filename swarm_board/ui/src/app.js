@@ -31,9 +31,13 @@ function selectFlow(id, pin) {
   const same = id === CUR;
   CUR = id; CUR_M = buildModel(flowById(id));
   if (!same) { MAP.pin = null; MAP.scope = null; MAP.hover = null; resetFocus(); hideCard(); }
-  hydrate(id);
+  const full = hydrate(id);
   refreshLens();
-  if (pin && CUR_M.by[pin]) pinAgent(pin); else syncDock();
+  if (pin && CUR_M.by[pin]) pinAgent(pin);
+  else {
+    syncDock();  // the summary lists few agents: pin once the full flow is here, unless the user moved on
+    if (pin) full.then(() => { if (CUR === id && MAP.pin == null && CUR_M && CUR_M.by[pin]) pinAgent(pin); });
+  }
   renderHeader(); writeHash(); syncClock();
 }
 function setLens(l) {
@@ -307,7 +311,7 @@ function boot() {
     enterDemo(h);
   } else {
     renderHeader(); buildMap(false);
-    loadFlows(false).then(() => { if (h.a && CUR_M && CUR_M.by[h.a]) pinAgent(h.a); focusFromHash(h); });
+    loadFlows(false).then(() => hydrate(CUR)).then(() => { if (h.a && MAP.pin == null && CUR_M && CUR_M.by[h.a]) pinAgent(h.a); focusFromHash(h); });
     connectSSE();
   }
   window.SB = { MAP, DS, selectFlow, setLens, pinAgent, resetMap, toggleCluster, setTheme, placeCard, showCard, light, drill, focusUp, crumbGo, fitView, applyView };

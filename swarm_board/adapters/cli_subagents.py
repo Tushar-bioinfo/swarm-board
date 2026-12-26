@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import Counter, OrderedDict
+import itertools
 import json
 import os
 from pathlib import Path
@@ -147,7 +148,7 @@ def _parse_grok_events_details(
                 if (
                     '"tool_started"' not in line
                     and '"mcp_tool_call_started"' not in line
-                    and '"error"' not in line
+                    and 'error"' not in line
                     and '"failed"' not in line
                     and '"permission_' not in line
                     and '"turn_ended"' not in line
@@ -166,6 +167,7 @@ def _parse_grok_events_details(
                         counts[tname.strip()] += 1
                 elif etype == "permission_requested":
                     pending_perm = True
+                    turn_ended = False
                 elif etype in ("permission_resolved", "turn_ended"):
                     pending_perm = False
                     if etype == "turn_ended":
@@ -484,6 +486,23 @@ def _bound_hint(text: Any, limit: int = 400) -> str | None:
     return cleaned[:limit]
 
 
+def _read_head_ts(path: Path, max_lines: int = 6) -> float | None:
+    """Timestamp of the first dated line: when the session really started."""
+    try:
+        with path.open("rb") as fh:
+            for raw in itertools.islice(fh, max_lines):
+                try:
+                    obj = json.loads(raw)
+                except ValueError:
+                    continue
+                ts = parse_iso_ts(obj.get("timestamp") or obj.get("ts")) if isinstance(obj, dict) else None
+                if ts is not None:
+                    return ts
+    except OSError:
+        pass
+    return None
+
+
 def _read_head_user_prompt(
     path: Path,
     *,
@@ -787,8 +806,11 @@ def _parse_grok_session(
     g_trace, g_errors, g_phase = (
         _parse_grok_events_details(events_path) if events_path.is_file() else ([], [], None)
     )
-    if state != "waiting" and g_phase == "waiting_approval":
-        g_phase = None
+    if g_phase == "waiting_approval":
+        if ref_mtime is not None and (now_ts - ref_mtime) <= GROK_STALE_THRESHOLD_S:
+            state = "waiting"  # asked for permission after its last finished turn
+        else:
+            g_phase = None
 
     parsed = {
         "sid": sid,
@@ -1169,8 +1191,8 @@ def _discover_codex_flows(
             if u_ts is not None:
                 ends.append(u_ts)
 
-            model = str(r.get("model") or "codex").strip()
             u_rec = usage_index.get(tid)
+            model = str(r.get("model") or (u_rec or {}).get("model") or "codex").strip()
             tokens: dict[str, int] | None = None
             cost_usd: float | None = None
             cost_estimated = True
@@ -1182,7 +1204,7 @@ def _discover_codex_flows(
                     cost_estimated = False
                 else:
                     cost_usd = rate_table.estimate_cost_usd(
-                        model or u_rec.get("model"),
+                        model,
                         tokens,
                         cache_read=u_rec.get("cacheRead"),
                         cache_write=u_rec.get("cacheWrite"),
@@ -1792,6 +1814,7 @@ def _discover_claude_flows(
                 if slink:
                     links.append(slink)
 
+                first_ts = _read_head_ts(read_path) or first_ts  # `tail` holds only the last 30 lines
                 s_iso = to_iso_utc(first_ts or last_ts)
                 e_iso = to_iso_utc(last_ts)
                 head_prompt = _read_head_user_prompt(read_path)

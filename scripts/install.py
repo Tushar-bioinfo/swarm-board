@@ -19,7 +19,7 @@ SKILL_SOURCE = REPO_ROOT / "skills" / "swarm-board"
 ENSURE_SCRIPT = REPO_ROOT / "scripts" / "ensure-server.sh"
 BUILD_SCRIPT = REPO_ROOT / "swarm_board" / "ui" / "build.py"
 UI_INDEX = REPO_ROOT / "swarm_board" / "ui" / "index.html"
-UI_SIZE_LIMIT = 153_600
+UI_SIZE_LIMIT = 307_200  # same as swarm_board/ui/build.py
 
 VALID_TARGETS = ("antigravity", "claude", "codex", "grok")
 AGY_HOOK_MATCHER = "mcp_t3-code_delegate_task|delegate_task|swarm|invoke_subagent|run_workflow"

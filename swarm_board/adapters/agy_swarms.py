@@ -1005,8 +1005,8 @@ def _build_swarm_flow(
         if not m_cid:
             continue
         tp = brain_dir / m_cid / ".system_generated" / "logs" / "transcript.jsonl"
+        transcript_paths[m_name] = tp  # also when missing, so the cache notices the file once it appears
         if tp.is_file():
-            transcript_paths[m_name] = tp
             parsed = _parse_transcript(tp)
             if parsed is not None:
                 transcripts_by_member[m_name] = parsed

@@ -213,6 +213,7 @@ class LiveVmTests(unittest.TestCase):
                     for forbidden in ("agy ", "grok ", "cursor ", "muse "):
                         self.assertFalse(cmd.startswith(forbidden), f"Invented CLI resume cmd: {cmd}")
 
+    @unittest.skipUnless(Path("/proc/self/status").exists(), "reads memory use from /proc (Linux)")
     def test_live_active_threads_zero_zombie_committees_and_flat_rss(self) -> None:
         active = self.reg.list_active_threads(force=True)
         self.assertIsInstance(active, list)

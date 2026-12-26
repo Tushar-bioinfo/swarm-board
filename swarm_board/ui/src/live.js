@@ -225,7 +225,7 @@ function deriveStats(rng) {
     costByType: ct, buckets: { t0, step, derived: true, b: ks.map((k) => ({ t: k - ks[0], v: B[k] })) }, byModel: rows, topAgents: top.slice(0, 100) };
 }
 async function loadOutput(f, o) {
-  if (!f || !o || o._loaded || o._err || /^(video|audio|post)$/.test(o.kind)) return o;
+  if (!f || !o || o._loaded || o._err || /^(video|audio)$/.test(o.kind)) return o;
   if (DEMO) { if (o.body == null) o._err = 'Output content streams from the board server.'; else o._loaded = true; return o; }
   return once(`out:${f.id}|${o.id}`, async () => {
     try {

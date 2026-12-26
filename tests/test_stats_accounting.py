@@ -1478,7 +1478,7 @@ class ClaudeCostResolutionTests(unittest.TestCase):
             # Matching fileSize hits UsageIndex with 0 JSONL disk reads.
             with patch("swarm_board.schema.parse_claude_jsonl_usage", side_effect=AssertionError("should not parse unchanged file")):
                 rec_fast, p_fast = resolve_claude_usage(sess_id, usage_index=ui, claude_map=cmap)
-            self.assertEqual(p_fast, jpath)
+            self.assertEqual(p_fast.resolve(), jpath.resolve())  # macOS: /var is a link to /private/var
             assert rec_fast is not None
             self.assertEqual(rec_fast["in"], 999)
 
