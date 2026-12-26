@@ -52,7 +52,7 @@ function mergeFlows(list, full) {
 }
 function mergeOutputs(pv, nx) {
   const by = new Map(pv.map((o) => [o.id, o]));
-  return nx.map((o) => { const p = by.get(o.id); if (p && p._loaded && (p.size === o.size || o.size == null)) return Object.assign({}, o, { body: p.body, messages: p.messages, truncated: p.truncated, _loaded: true }); return o; });
+  return nx.map((o) => { const p = by.get(o.id); if (p && p._loaded && (p.size === o.size || o.size == null)) return Object.assign({}, o, { body: p.body, messages: p.messages, detail: p.detail, truncated: p.truncated, _loaded: true }); return o; });
 }
 
 /* ---------- loaders ---------- */
@@ -225,7 +225,7 @@ function deriveStats(rng) {
     costByType: ct, buckets: { t0, step, derived: true, b: ks.map((k) => ({ t: k - ks[0], v: B[k] })) }, byModel: rows, topAgents: top.slice(0, 100) };
 }
 async function loadOutput(f, o) {
-  if (!f || !o || o._loaded || o._err || /^(video|audio|post)$/.test(o.kind)) return o;
+  if (!f || !o || o._loaded || o._err || /^(video|audio)$/.test(o.kind)) return o;
   if (DEMO) { if (o.body == null) o._err = 'Output content streams from the board server.'; else o._loaded = true; return o; }
   return once(`out:${f.id}|${o.id}`, async () => {
     try {

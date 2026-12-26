@@ -3212,7 +3212,7 @@ def stop_server(
     """Stop a verified Swarm Board server process cleanly."""
     resolved_state = get_state_dir(state_dir)
     state_file = resolved_state / "server.json"
-    status = server_status(state_dir=resolved_state, host=host, port=port, timeout=1.0)
+    status = server_status(state_dir=state_dir, host=host, port=port, timeout=1.0)
     if not status.get("running"):
         return {
             "ok": True,

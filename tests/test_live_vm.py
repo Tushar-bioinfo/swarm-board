@@ -13,7 +13,7 @@ from swarm_board.adapters import BoardRegistry
 from swarm_board.adapters.harness_runs import HARNESS_STALE_THRESHOLD_S
 from swarm_board.adapters.t3_delegations import discover_t3_flows
 from swarm_board.safety import redact_if_secret_name
-from swarm_board.schema import VALID_STATES, default_t3_userdata_dir
+from swarm_board.schema import VALID_STATES, default_t3_userdata_dir, default_usage_cache_path
 
 EXPECTED_ACTIVE_THREAD_KEYS = frozenset(
     {
@@ -124,7 +124,7 @@ class LiveVmTests(unittest.TestCase):
             check=True,
         )
         rss_mb = float(proc.stdout.strip().splitlines()[-1])
-        usage_cache = T3_USERDATA_DIR / "usage-scan-cache-v17.json"
+        usage_cache = default_usage_cache_path()  # T3 raises the version in its name
         usage_cache_mb = (
             usage_cache.stat().st_size / (1024.0 * 1024.0) if usage_cache.is_file() else 0.0
         )
@@ -254,6 +254,9 @@ class LiveVmTests(unittest.TestCase):
                             HARNESS_STALE_THRESHOLD_S + 30.0,
                             f"Zombie running committee seat {flow['id']}/{agent['id']} age={age_s:.0f}s",
                         )
+
+        if not Path("/proc/self/status").exists():
+            return  # the memory check below reads /proc (Linux)
 
         # Verify repeated snapshot_digest() keeps steady-state VmRSS flat
         proc = subprocess.run(

@@ -1815,7 +1815,6 @@ class BackgroundLabeler:
                 if not self._queue:
                     continue
                 bhash, flow_id, flow_title, items = self._queue.popleft()
-                self._queued_batches.discard(bhash)
 
             try:
                 self.run_batch_sync(flow_id, flow_title, items)
@@ -1830,6 +1829,10 @@ class BackgroundLabeler:
                     delay = min(300.0, 5.0 * (3 ** max(0, self._consecutive_failures - 1)))
                     self._backoff_until = time.monotonic() + delay
                     self._completed_batches[bhash] = time.monotonic()
+            finally:
+                # Only now: while the paid call runs, the same batch must not be queued again.
+                with self._lock:
+                    self._queued_batches.discard(bhash)
 
     def close(self, timeout: float = 2.0) -> None:
         """Stop the worker thread cleanly."""

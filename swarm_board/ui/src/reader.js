@@ -33,7 +33,8 @@ function outputBody(f, o) {
   if (o._err) return { html: `<p class="soft">${E(o._err)}</p>`, raw: '' };
   const m = mediaHTML(f.id, o);
   if (m) return { html: m, raw: o.path || '' };
-  if (o.body == null && !o.messages) { loadOutput(f, o).then(() => { if (RDR.cur && RDR.cur.o === o) showReader(); }); return { html: '<p class="soft">Loading output…</p>', raw: '' }; }
+  if (o.body == null && !o.messages && !o._loaded) { loadOutput(f, o).then(() => { if (RDR.cur && RDR.cur.o === o) showReader(); }); return { html: '<p class="soft">Loading output…</p>', raw: '' }; }
+  if (o.body == null && !o.messages) return { html: `<p class="soft">${E(o.detail || 'Nothing to show for this output.')}</p>`, raw: '' };
   const b = o.body || '';
   if (o.kind === 'transcript' && isArr(o.messages) && o.messages.length) return { html: msgsHTML(o.messages.slice(-80), 0), raw: b };
   MD_FID = f.id;

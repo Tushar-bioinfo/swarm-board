@@ -29,11 +29,15 @@ function refreshLens() {
 function selectFlow(id, pin) {
   if (!DS.flows.has(id)) return;
   const same = id === CUR;
-  CUR = id; CUR_M = buildModel(flowById(id));
+  CUR = id; CUR_M = buildModel(flowById(id)); WANT = null;
   if (!same) { MAP.pin = null; MAP.scope = null; MAP.hover = null; resetFocus(); hideCard(); }
-  hydrate(id);
+  const full = hydrate(id);
   refreshLens();
-  if (pin && CUR_M.by[pin]) pinAgent(pin); else syncDock();
+  if (pin && CUR_M.by[pin]) pinAgent(pin);
+  else {
+    syncDock();
+    if (pin) pinWhenLoaded(pin, full);  // the summary lists few agents
+  }
   renderHeader(); writeHash(); syncClock();
 }
 function setLens(l) {
@@ -158,7 +162,7 @@ function runCmd(key) {
   else if (t === 'flow') selectFlow(id);
   else if (COMMANDS[+id]) COMMANDS[+id][2]();
 }
-function toggleTable() { DOCK.table = !DOCK.table; if (LENS !== 'map') setLens('map'); if (DOCK.table && MAP.pin) pinAgent(null); else syncDock(); }
+function toggleTable() { WANT = null; DOCK.table = !DOCK.table; if (LENS !== 'map') setLens('map'); if (DOCK.table && MAP.pin) pinAgent(null); else syncDock(); }
 function nextNeed() {
   const L = allNeeds(); if (!L.length) { toast('Nothing needs you'); return; }
   NEED_I = (NEED_I + 1) % L.length;
@@ -307,7 +311,9 @@ function boot() {
     enterDemo(h);
   } else {
     renderHeader(); buildMap(false);
-    loadFlows(false).then(() => { if (h.a && CUR_M && CUR_M.by[h.a]) pinAgent(h.a); focusFromHash(h); });
+    loadFlows(false).then(() => {
+      if (h.a || h.z) whenLoaded(hydrate(CUR), () => { if (h.a && CUR_M.by[h.a]) pinAgent(h.a); focusFromHash(h); });
+    });
     connectSSE();
   }
   window.SB = { MAP, DS, selectFlow, setLens, pinAgent, resetMap, toggleCluster, setTheme, placeCard, showCard, light, drill, focusUp, crumbGo, fitView, applyView };
