@@ -2979,7 +2979,7 @@ def _build_t3_flows_from_conn(
             _T3_FLOWS_CACHE_MAX,
         )
 
-    return _refresh_running_durations(flows, effective_now) if not built_flows else flows
+    return _refresh_running_durations(flows, effective_now)
 
 
 def _build_active_threads_from_conn(
@@ -3765,11 +3765,9 @@ def load_t3_flow_timeline_data(
         db_ino = 0
     db_key = str(resolved_db)
 
-    out: dict[str, dict[str, Any]] = {
-        tid: {"runs": [], "turns": [], "items": []} for tid in clean_tids
-    }
-
+    out: dict[str, dict[str, Any]] = {}
     for attempt in range(2):
+        out = {tid: {"runs": [], "turns": [], "items": []} for tid in clean_tids}  # a retry starts empty
         try:
             conn = _get_ro_conn(resolved_db)
             run_cols = _table_columns(conn, "orchestration_v2_projection_runs", db_key=db_key, db_ino=db_ino)

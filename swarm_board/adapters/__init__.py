@@ -2982,6 +2982,9 @@ class BoardRegistry:
                     or tu_obj.get("cache_read_input_tokens")
                     or 0
                 )
+                if "cachedInputTokens" in tu_obj:  # T3 counts cached and cache-writing tokens inside inputTokens
+                    ca_t += int(tu_obj.get("cacheCreationTokens") or 0)
+                    in_t = max(0, in_t - ca_t)
                 out_t = int(tu_obj.get("outputTokens") or tu_obj.get("output_tokens") or 0)
                 if in_t or ca_t or out_t:
                     usage_series.append(

@@ -15,8 +15,10 @@ from unittest import mock
 
 from scripts import install
 from swarm_board import server
+from swarm_board.adapters import BoardRegistry
 from swarm_board.adapters.agy_swarms import discover_swarms
 from swarm_board.adapters.cli_subagents import _parse_grok_events_details, discover_cli_flows
+from swarm_board.adapters.t3_delegations import load_t3_flow_timeline_data
 from swarm_board.labeler import BackgroundLabeler
 from swarm_board.schema import RateTable, UsageIndex, to_iso_utc
 from swarm_board.ui import build
@@ -124,6 +126,22 @@ class AuditRegressions(unittest.TestCase):
         (sess / "summary.json").write_text(json.dumps({"session_kind": "headless", "info": {"id": "s1"}, "created_at": now, "updated_at": now}))
         agent = self._cli_flows(grok_sessions_root=self.root / "grok")[0]["agents"][0]
         self.assertEqual((agent["state"], agent["phase"]), ("waiting", "waiting_approval"))
+
+    def test_timeline_counts_cached_tokens_once(self) -> None:
+        turn = {"started_at": "2026-11-25T10:00:00Z", "completed_at": "2026-11-25T10:01:00Z", "ttu": json.dumps(
+            {"inputTokens": 10000, "cachedInputTokens": 8000, "cacheCreationTokens": 1000, "outputTokens": 500})}
+        _, usage, _ = BoardRegistry(config={})._build_t3_agent_segments({"turns": [turn]}, None)
+        self.assertEqual([(u["in"], u["cache"], u["out"]) for u in usage], [(1000, 9000, 500)])
+
+    def test_a_retried_timeline_query_does_not_double_the_turns(self) -> None:
+        db = self.root / "t3.sqlite"
+        with sqlite3.connect(db) as con:
+            con.execute("CREATE TABLE orchestration_v2_projection_runs (thread_id TEXT, status TEXT, ordinal INTEGER)")
+            con.execute("INSERT INTO orchestration_v2_projection_runs VALUES ('t', 'completed', 1)")
+            # No `ordinal` column: the third query fails on both tries.
+            con.execute("CREATE TABLE orchestration_v2_projection_turn_items (thread_id TEXT, type TEXT)")
+        con.close()
+        self.assertEqual(len(load_t3_flow_timeline_data(db, ["t"])["t"]["runs"]), 1)
 
     def test_verify_allows_the_page_size_the_build_allows(self) -> None:
         self.assertEqual(install.UI_SIZE_LIMIT, build.SIZE_LIMIT)
