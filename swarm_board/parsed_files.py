@@ -1,0 +1,91 @@
+"""What the slow parsers found in each transcript, kept between two runs of the server.
+
+Transcripts rarely change once written, yet every start read hundreds of them again. Each entry carries the file's
+time and size, so a changed file is read anew. Only counts, model names and short tool or error lines are kept.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import os
+from pathlib import Path
+import tempfile
+from typing import Any
+
+from swarm_board import schema
+from swarm_board.adapters import cli_subagents, harness_runs, t3_delegations
+
+_LOGGER = logging.getLogger(__name__)
+FILE_NAME = "parsed-files.json"
+_CACHES = {
+    "claude_details": (cli_subagents._CLAUDE_SUB_DETAIL_CACHE, cli_subagents._CACHE_LOCK),
+    "claude_usage": (schema._CLAUDE_JSONL_USAGE_CACHE, schema._CLAUDE_CACHE_LOCK),
+    "agy_runs": (harness_runs._AGY_TRANSCRIPT_CACHE, harness_runs._CACHE_LOCK),
+    "agy_threads": (t3_delegations._TRANSCRIPT_CACHE, t3_delegations._CACHE_LOCK),
+}
+
+
+def _code_version() -> str:
+    """Changes with the parsers, so that new code never uses what old code found."""
+    digest = hashlib.sha256()
+    for mod in (schema, cli_subagents, harness_runs, t3_delegations):
+        digest.update(Path(mod.__file__).read_bytes())
+    return digest.hexdigest()[:16]
+
+
+def _pack(value: Any) -> Any:
+    """JSON has no tuples: mark them, so that the parsers get back exactly what they stored."""
+    if isinstance(value, tuple):
+        return {"()": [_pack(v) for v in value]}
+    if isinstance(value, list):
+        return [_pack(v) for v in value]
+    if isinstance(value, dict):
+        return {k: _pack(v) for k, v in value.items()}
+    return value
+
+
+def _unpack(value: dict[str, Any]) -> Any:
+    return tuple(value["()"]) if value.keys() == {"()"} else value
+
+
+def load(state_dir: Path) -> int:
+    """Fill the parsers' caches from the last run; returns the number of files. Never raises."""
+    try:
+        raw = json.loads((state_dir / FILE_NAME).read_text(encoding="utf-8"), object_hook=_unpack)
+        if raw["version"] != _code_version():
+            return 0
+        count = 0
+        for name, (cache, lock) in _CACHES.items():
+            entries = {k: v for k, v in raw["caches"].get(name, {}).items() if isinstance(v, tuple)}
+            with lock:
+                for key, entry in entries.items():
+                    cache.setdefault(key, entry)
+            count += len(entries)
+        return count
+    except FileNotFoundError:
+        return 0
+    except Exception as exc:  # noqa: BLE001 - a damaged file only costs time
+        _LOGGER.debug("Could not use %s: %s", FILE_NAME, exc)
+        return 0
+
+
+def save(state_dir: Path) -> None:
+    """Write the caches for the next run, readable only by the user. Never raises."""
+    tmp_name = None
+    try:
+        caches = {}
+        for name, (cache, lock) in _CACHES.items():
+            with lock:
+                caches[name] = dict(cache)
+        text = json.dumps(_pack({"version": _code_version(), "caches": caches}), separators=(",", ":"))
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{FILE_NAME}-", dir=str(state_dir))  # mode 0600
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        os.replace(tmp_name, state_dir / FILE_NAME)
+        tmp_name = None
+    except Exception as exc:  # noqa: BLE001
+        _LOGGER.debug("Could not write %s: %s", FILE_NAME, exc)
+    finally:
+        if tmp_name is not None:
+            Path(tmp_name).unlink(missing_ok=True)

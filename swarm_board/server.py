@@ -33,6 +33,7 @@ import time
 from typing import Any, Callable
 from urllib.parse import parse_qs, unquote, urlsplit
 
+from . import parsed_files
 from .adapters import BoardRegistry, _active_thread_sort_key, _live_flow_to_active_thread
 from .safety import is_path_allowed, redact_if_secret_name
 
@@ -3295,6 +3296,7 @@ def run_server(
     prev_handlers: dict[int, Any] = {}
     my_pid = os.getpid()
     wrote_state_file = False
+    parsed_files.load(resolved_state)
     try:
         server = create_server(
             registry=registry,
@@ -3354,6 +3356,7 @@ def run_server(
         try:
             if server is not None:
                 server.server_close()
+                parsed_files.save(resolved_state)
         finally:
             if wrote_state_file:
                 _remove_server_json_if_owner(state_file, my_pid)
