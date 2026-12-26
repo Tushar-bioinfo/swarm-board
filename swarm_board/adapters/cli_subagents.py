@@ -163,13 +163,11 @@ def _parse_grok_events_details(
                 etype = str(obj.get("type") or "")
                 if etype in ("tool_started", "mcp_tool_call_started"):
                     tname = obj.get("tool_name")
-                    pending_perm = False  # it works again, so the question was answered
                     if isinstance(tname, str) and tname.strip():
                         counts[tname.strip()] += 1
                 elif etype == "permission_requested":
                     pending_perm = True
-                    turn_ended = False
-                elif etype == "turn_ended" or etype.startswith("permission_"):
+                elif etype in ("permission_resolved", "turn_ended"):
                     pending_perm = False
                     if etype == "turn_ended":
                         turn_ended = True
@@ -807,12 +805,8 @@ def _parse_grok_session(
     g_trace, g_errors, g_phase = (
         _parse_grok_events_details(events_path) if events_path.is_file() else ([], [], None)
     )
-    if g_phase == "waiting_approval":
-        asked = _safe_mtime(events_path)  # not ref_mtime: another file may be newer than the question
-        if asked is not None and (now_ts - asked) <= GROK_STALE_THRESHOLD_S:
-            state = "waiting"  # asked for permission after its last finished turn
-        else:
-            g_phase = None
+    if state != "waiting" and g_phase == "waiting_approval":
+        g_phase = None
 
     parsed = {
         "sid": sid,

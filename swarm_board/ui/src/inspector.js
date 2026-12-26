@@ -1,11 +1,12 @@
 // ===== inspector.js · right dock: pinned-agent inspector or the slide-in book table =====
 const DOCK = { open: false, mode: null, table: false };
 const SCOPE_WORD = { own: 'Own', kids: 'Own + children', sub: 'Whole subtree' };
-let WANT = null;  // the last agent asked for whose flow is still loading; any newer choice replaces it
-function pinWhenLoaded(id, loading) {
-  const fid = CUR, w = (WANT = { id });
-  loading.then(() => { if (WANT === w && CUR === fid && CUR_M && CUR_M.by[id]) pinAgent(id); });
+let WANT = null;  // what to show once the open flow has loaded; any newer choice replaces it
+function whenLoaded(loading, show) {
+  const fid = CUR, w = (WANT = {});
+  loading.then(() => { if (WANT === w && CUR === fid && CUR_M) { WANT = null; show(); } });
 }
+const pinWhenLoaded = (id, loading) => whenLoaded(loading, () => { if (CUR_M.by[id]) pinAgent(id); });
 function pinAgent(id, opts) {
   WANT = null;
   opts = opts || {};

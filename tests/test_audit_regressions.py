@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import json
-import os
 from pathlib import Path
 import re
 import shutil
@@ -113,28 +112,10 @@ class AuditRegressions(unittest.TestCase):
         return discover_cli_flows(**{"grok_sessions_root": none, "codex_db_path": none, "claude_root": self.root / "claude",
                                      "dropin_dir": none, **kw})
 
-    def test_grok_shows_api_errors_and_a_wait_for_permission(self) -> None:
+    def test_grok_shows_api_errors(self) -> None:
         path = self.root / "events.jsonl"
-        _jsonl(path, [{"type": "api_error", "message": "rate limit"}, {"type": "turn_ended", "outcome": "completed"},
-                      {"type": "permission_requested"}])
-        _, errors, phase = _parse_grok_events_details(path)
-        self.assertEqual([e["msg"] for e in errors], ["rate limit"])
-        self.assertEqual(phase, "waiting_approval")
-        for later in ({"type": "tool_started", "tool_name": "x"}, {"type": "permission_denied"}, {"type": "turn_ended"}):
-            _jsonl(path, [{"type": "permission_requested"}, later])
-            self.assertIsNone(_parse_grok_events_details(path)[2], later)
-
-    def test_grok_session_waiting_for_permission_is_waiting(self) -> None:
-        now = to_iso_utc(time.time())
-        sess = self.root / "grok" / "p" / "s1"
-        _jsonl(sess / "events.jsonl", [{"type": "turn_ended", "outcome": "completed"}, {"type": "permission_requested"}])
-        (sess / "summary.json").write_text(json.dumps({"session_kind": "headless", "info": {"id": "s1"}, "created_at": now, "updated_at": now}))
-        agent = self._cli_flows(grok_sessions_root=self.root / "grok")[0]["agents"][0]
-        self.assertEqual((agent["state"], agent["phase"]), ("waiting", "waiting_approval"))
-        old = time.time() - 7200
-        os.utime(sess / "events.jsonl", (old, old))  # the question is hours old, only the summary is new
-        agent = self._cli_flows(grok_sessions_root=self.root / "grok")[0]["agents"][0]
-        self.assertNotEqual(agent["state"], "waiting")
+        _jsonl(path, [{"type": "api_error", "message": "rate limit"}])
+        self.assertEqual([e["msg"] for e in _parse_grok_events_details(path)[1]], ["rate limit"])
 
     def test_timeline_counts_cached_tokens_once(self) -> None:
         turn = {"started_at": "2026-11-25T10:00:00Z", "completed_at": "2026-11-25T10:01:00Z", "ttu": json.dumps(
@@ -188,7 +169,7 @@ const showReader = () => { if (++shown > 5) { console.log('LOOP'); process.exit(
     @unittest.skipUnless(shutil.which("node"), "node not installed")
     def test_only_the_last_agent_asked_for_is_pinned(self) -> None:
         src = (UI / "inspector.js").read_text()
-        fn = re.search(r"(?ms)^let WANT.*?^}", src).group(0)
+        fn = re.search(r"(?ms)^let WANT.*?^const pinWhenLoaded[^\n]*", src).group(0)
         js = fn + """
 let CUR = 'A', pins = []; const CUR_M = { by: { a1: 1, a2: 1 } }, pinAgent = (id) => { WANT = null; pins.push(id); };
 const run = async (steps) => { pins = []; CUR = 'A'; WANT = null; let go; const p = new Promise((r) => { go = r; }); steps(p); go(); await p; await 0; console.log(pins.join() || '-'); };

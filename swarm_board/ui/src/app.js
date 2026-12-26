@@ -162,7 +162,7 @@ function runCmd(key) {
   else if (t === 'flow') selectFlow(id);
   else if (COMMANDS[+id]) COMMANDS[+id][2]();
 }
-function toggleTable() { DOCK.table = !DOCK.table; if (LENS !== 'map') setLens('map'); if (DOCK.table && MAP.pin) pinAgent(null); else syncDock(); }
+function toggleTable() { WANT = null; DOCK.table = !DOCK.table; if (LENS !== 'map') setLens('map'); if (DOCK.table && MAP.pin) pinAgent(null); else syncDock(); }
 function nextNeed() {
   const L = allNeeds(); if (!L.length) { toast('Nothing needs you'); return; }
   NEED_I = (NEED_I + 1) % L.length;
@@ -312,9 +312,7 @@ function boot() {
   } else {
     renderHeader(); buildMap(false);
     loadFlows(false).then(() => {
-      const f = CUR, full = hydrate(f);
-      if (h.a && MAP.pin == null) pinWhenLoaded(h.a, full);
-      full.then(() => { if (CUR === f) focusFromHash(h); });
+      if (h.a || h.z) whenLoaded(hydrate(CUR), () => { if (h.a && CUR_M.by[h.a]) pinAgent(h.a); focusFromHash(h); });
     });
     connectSSE();
   }

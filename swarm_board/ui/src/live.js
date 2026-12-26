@@ -52,7 +52,7 @@ function mergeFlows(list, full) {
 }
 function mergeOutputs(pv, nx) {
   const by = new Map(pv.map((o) => [o.id, o]));
-  return nx.map((o) => { const p = by.get(o.id); if (p && p._loaded && (p.size === o.size || o.size == null)) return Object.assign({}, o, { body: p.body, messages: p.messages, truncated: p.truncated, _loaded: true }); return o; });
+  return nx.map((o) => { const p = by.get(o.id); if (p && p._loaded && (p.size === o.size || o.size == null)) return Object.assign({}, o, { body: p.body, messages: p.messages, detail: p.detail, truncated: p.truncated, _loaded: true }); return o; });
 }
 
 /* ---------- loaders ---------- */
