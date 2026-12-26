@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -89,6 +90,7 @@ class AuditRegressions(unittest.TestCase):
         agent = next(a for a in flow["agents"] if a["id"] == "agent-a")
         self.assertEqual(agent["startedAt"][:19], "2026-11-25T10:00:00")
         self.assertEqual(agent["durS"], 390)
+        self.assertEqual(flow["startedAt"][:19], "2026-11-25T10:00:00")
 
     def test_codex_without_a_model_is_priced_by_its_usage_record(self) -> None:
         db = self.root / "state.sqlite"
@@ -118,6 +120,9 @@ class AuditRegressions(unittest.TestCase):
         _, errors, phase = _parse_grok_events_details(path)
         self.assertEqual([e["msg"] for e in errors], ["rate limit"])
         self.assertEqual(phase, "waiting_approval")
+        for later in ({"type": "tool_started", "tool_name": "x"}, {"type": "permission_denied"}, {"type": "turn_ended"}):
+            _jsonl(path, [{"type": "permission_requested"}, later])
+            self.assertIsNone(_parse_grok_events_details(path)[2], later)
 
     def test_grok_session_waiting_for_permission_is_waiting(self) -> None:
         now = to_iso_utc(time.time())
@@ -126,6 +131,10 @@ class AuditRegressions(unittest.TestCase):
         (sess / "summary.json").write_text(json.dumps({"session_kind": "headless", "info": {"id": "s1"}, "created_at": now, "updated_at": now}))
         agent = self._cli_flows(grok_sessions_root=self.root / "grok")[0]["agents"][0]
         self.assertEqual((agent["state"], agent["phase"]), ("waiting", "waiting_approval"))
+        old = time.time() - 7200
+        os.utime(sess / "events.jsonl", (old, old))  # the question is hours old, only the summary is new
+        agent = self._cli_flows(grok_sessions_root=self.root / "grok")[0]["agents"][0]
+        self.assertNotEqual(agent["state"], "waiting")
 
     def test_timeline_counts_cached_tokens_once(self) -> None:
         turn = {"started_at": "2026-11-25T10:00:00Z", "completed_at": "2026-11-25T10:01:00Z", "ttu": json.dumps(
@@ -169,12 +178,29 @@ const showReader = () => { if (++shown > 5) { console.log('LOOP'); process.exit(
   for (const r of [{ ok: true, body: 'long text' }, { ok: true, detail: 'no body' }]) {
     calls = shown = 0; reply = r; RDR.cur.o = { id: 'post-2', kind: 'post', body: null };
     showReader(); await new Promise((d) => setTimeout(d, 20));
-    console.log(calls, shown, last.includes('long text'));
+    console.log(calls, shown, ['long text', 'no body'].find((t) => last.includes(t)));
   }
 })();
 """
         out = subprocess.run(["node", "-e", js], capture_output=True, text=True, timeout=20)
-        self.assertEqual(out.stdout.split("\n")[:2], ["1 2 true", "1 2 false"], out.stdout + out.stderr[-500:])
+        self.assertEqual(out.stdout.split("\n")[:2], ["1 2 long text", "1 2 no body"], out.stdout + out.stderr[-500:])
+
+    @unittest.skipUnless(shutil.which("node"), "node not installed")
+    def test_only_the_last_agent_asked_for_is_pinned(self) -> None:
+        src = (UI / "inspector.js").read_text()
+        fn = re.search(r"(?ms)^let WANT.*?^}", src).group(0)
+        js = fn + """
+let CUR = 'A', pins = []; const CUR_M = { by: { a1: 1, a2: 1 } }, pinAgent = (id) => { WANT = null; pins.push(id); };
+const run = async (steps) => { pins = []; CUR = 'A'; WANT = null; let go; const p = new Promise((r) => { go = r; }); steps(p); go(); await p; await 0; console.log(pins.join() || '-'); };
+(async () => {
+  await run((p) => { pinWhenLoaded('a1', p); });
+  await run((p) => { pinWhenLoaded('a1', p); pinWhenLoaded('a2', p); });
+  await run((p) => { pinWhenLoaded('a1', p); CUR = 'B'; });
+  await run((p) => { pinWhenLoaded('a1', p); pinAgent('a2'); });
+})();
+"""
+        out = subprocess.run(["node", "-e", js], capture_output=True, text=True, timeout=20)
+        self.assertEqual(out.stdout.split(), ["a1", "a2", "-", "a2"], out.stderr[-500:])
 
 
 if __name__ == "__main__":

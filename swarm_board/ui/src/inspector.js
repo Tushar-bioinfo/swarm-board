@@ -1,7 +1,13 @@
 // ===== inspector.js · right dock: pinned-agent inspector or the slide-in book table =====
 const DOCK = { open: false, mode: null, table: false };
 const SCOPE_WORD = { own: 'Own', kids: 'Own + children', sub: 'Whole subtree' };
+let WANT = null;  // the last agent asked for whose flow is still loading; any newer choice replaces it
+function pinWhenLoaded(id, loading) {
+  const fid = CUR, w = (WANT = { id });
+  loading.then(() => { if (WANT === w && CUR === fid && CUR_M && CUR_M.by[id]) pinAgent(id); });
+}
 function pinAgent(id, opts) {
+  WANT = null;
   opts = opts || {};
   const M = CUR_M;
   if (id && (!M || !M.by[id])) id = null;

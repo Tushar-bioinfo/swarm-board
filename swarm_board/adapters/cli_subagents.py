@@ -163,12 +163,13 @@ def _parse_grok_events_details(
                 etype = str(obj.get("type") or "")
                 if etype in ("tool_started", "mcp_tool_call_started"):
                     tname = obj.get("tool_name")
+                    pending_perm = False  # it works again, so the question was answered
                     if isinstance(tname, str) and tname.strip():
                         counts[tname.strip()] += 1
                 elif etype == "permission_requested":
                     pending_perm = True
                     turn_ended = False
-                elif etype in ("permission_resolved", "turn_ended"):
+                elif etype == "turn_ended" or etype.startswith("permission_"):
                     pending_perm = False
                     if etype == "turn_ended":
                         turn_ended = True
@@ -807,7 +808,8 @@ def _parse_grok_session(
         _parse_grok_events_details(events_path) if events_path.is_file() else ([], [], None)
     )
     if g_phase == "waiting_approval":
-        if ref_mtime is not None and (now_ts - ref_mtime) <= GROK_STALE_THRESHOLD_S:
+        asked = _safe_mtime(events_path)  # not ref_mtime: another file may be newer than the question
+        if asked is not None and (now_ts - asked) <= GROK_STALE_THRESHOLD_S:
             state = "waiting"  # asked for permission after its last finished turn
         else:
             g_phase = None
@@ -1740,6 +1742,7 @@ def _discover_claude_flows(
                 except OSError:
                     fsize = None
 
+                first_ts = _read_head_ts(read_path) or first_ts  # `tail` holds only the last 30 lines
                 if first_ts is not None:
                     starts.append(first_ts)
                 if last_ts is not None:
@@ -1814,7 +1817,6 @@ def _discover_claude_flows(
                 if slink:
                     links.append(slink)
 
-                first_ts = _read_head_ts(read_path) or first_ts  # `tail` holds only the last 30 lines
                 s_iso = to_iso_utc(first_ts or last_ts)
                 e_iso = to_iso_utc(last_ts)
                 head_prompt = _read_head_user_prompt(read_path)

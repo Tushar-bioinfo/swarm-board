@@ -213,7 +213,6 @@ class LiveVmTests(unittest.TestCase):
                     for forbidden in ("agy ", "grok ", "cursor ", "muse "):
                         self.assertFalse(cmd.startswith(forbidden), f"Invented CLI resume cmd: {cmd}")
 
-    @unittest.skipUnless(Path("/proc/self/status").exists(), "reads memory use from /proc (Linux)")
     def test_live_active_threads_zero_zombie_committees_and_flat_rss(self) -> None:
         active = self.reg.list_active_threads(force=True)
         self.assertIsInstance(active, list)
@@ -255,6 +254,9 @@ class LiveVmTests(unittest.TestCase):
                             HARNESS_STALE_THRESHOLD_S + 30.0,
                             f"Zombie running committee seat {flow['id']}/{agent['id']} age={age_s:.0f}s",
                         )
+
+        if not Path("/proc/self/status").exists():
+            return  # the memory check below reads /proc (Linux)
 
         # Verify repeated snapshot_digest() keeps steady-state VmRSS flat
         proc = subprocess.run(
