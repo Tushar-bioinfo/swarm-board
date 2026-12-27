@@ -58,7 +58,7 @@ class ParsedFiles(unittest.TestCase):
     def test_other_code_or_a_damaged_store_is_ignored(self) -> None:
         self.parse()
         parsed_files.save(self.dir)
-        with mock.patch.object(parsed_files, "_code_version", return_value="other"):
+        with mock.patch.object(parsed_files, "_VERSION", "other"):
             self.assertEqual(parsed_files.load(self.dir), 0)
         for text in ("", "{", "[]", '{"version": 1}'):
             (self.dir / parsed_files.FILE_NAME).write_text(text)
@@ -92,6 +92,15 @@ class ParsedFiles(unittest.TestCase):
         self.assertNotIn("abcdef", text)
         self.assertNotIn("transcript.jsonl", text)
         self.assertIn("a.jsonl", text)  # its token counts hold nothing private
+        self.claude.unlink()
+        parsed_files.save(self.dir)
+        self.assertNotIn("a.jsonl", (self.dir / parsed_files.FILE_NAME).read_text())
+
+    def test_an_update_on_disk_does_not_relabel_old_results(self) -> None:
+        self.parse()
+        with mock.patch.object(parsed_files, "_code_version", return_value="new code on disk"):
+            parsed_files.save(self.dir)
+        self.assertEqual(json.loads((self.dir / parsed_files.FILE_NAME).read_text())["version"], parsed_files._VERSION)
 
 
 if __name__ == "__main__":

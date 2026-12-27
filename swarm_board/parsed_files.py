@@ -35,6 +35,9 @@ def _code_version() -> str:
     return digest.hexdigest()[:16]
 
 
+_VERSION = _code_version()  # of the code that runs: an update on disk while the server lives must not count
+
+
 def _pack(value: Any) -> Any:
     """JSON has no tuples: mark them, so that the parsers get back exactly what they stored."""
     if isinstance(value, tuple):
@@ -75,7 +78,7 @@ def load(state_dir: Path) -> int:
     """Fill the parsers' caches from the last run; returns the number of files. Never raises."""
     try:
         raw = json.loads((state_dir / FILE_NAME).read_text(encoding="utf-8"), object_hook=_unpack)
-        if raw["version"] != _code_version():
+        if raw["version"] != _VERSION:
             return 0
         found = {name: {k: v for k, v in raw["caches"][name].items() if _shape_ok(name, v)} for name in _CACHES}
     except FileNotFoundError:
@@ -94,14 +97,15 @@ def save(state_dir: Path) -> None:
     """Write the caches for the next run, readable only by the user. Never raises."""
     tmp_name = None
     try:
-        caches = {}
+        caches, seen = {}, 0
         for name, (cache, lock) in _CACHES.items():
             with lock:
                 entries = dict(cache)
+            seen += len(entries)
             caches[name] = {k: v for k, v in entries.items() if os.path.exists(k) and not _holds_secret(v)}
-        if not any(caches.values()):
+        if not seen:
             return  # nothing was read in this run: keep what the last one left
-        text = json.dumps(_pack({"version": _code_version(), "caches": caches}), separators=(",", ":"))
+        text = json.dumps(_pack({"version": _VERSION, "caches": caches}), separators=(",", ":"))
         fd, tmp_name = tempfile.mkstemp(prefix=f".{FILE_NAME}-", dir=str(state_dir))  # mode 0600
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(text)
