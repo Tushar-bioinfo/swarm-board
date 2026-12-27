@@ -3295,6 +3295,9 @@ def run_server(
     prev_handlers: dict[int, Any] = {}
     my_pid = os.getpid()
     wrote_state_file = False
+    from . import parsed_files  # here, so that --hook and --status stay quick
+
+    parsed_files.load(resolved_state)
     try:
         server = create_server(
             registry=registry,
@@ -3353,7 +3356,10 @@ def run_server(
     finally:
         try:
             if server is not None:
-                server.server_close()
+                try:
+                    server.server_close()
+                finally:
+                    parsed_files.save(resolved_state)
         finally:
             if wrote_state_file:
                 _remove_server_json_if_owner(state_file, my_pid)
